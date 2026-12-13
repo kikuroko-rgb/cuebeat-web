@@ -464,7 +464,7 @@ function renderScheduleWorkspaceBoard() {
                 tasks.forEach(task => {
                     const meta = getComboMeta(task.showId, task.song);
                     const isFull = meta.status === 'full';
-                    const hl = (meta.highlight || task.highlightSnapshot || '').trim();
+                    const hl = resolveTaskHighlight(task.showId, task.song, task.highlightSnapshot);
                     const isOverdue = isScheduleTaskOverdue(dateStr, meta);
 
                     const isSpecial = isShowSpecialSong(task.showId, task.song);
@@ -575,11 +575,36 @@ function priorityCopyPrefix(showId, song) {
     return getComboMeta(showId, song).isPriority ? '※' : '';
 }
 
+// 备注取值：歌单里有这首歌的记录 → 一律以记录为准（记录为空就是空）；
+// 只有歌单里已经没有这首歌（记录不存在）时，才回退到排期任务里的旧快照。
+// 以前的 `meta.highlight || snapshot` 会把「已清空的备注」用旧快照顶回来，这个函数就是修那个。
+function resolveTaskHighlight(showId, song, snapshot) {
+    const key = makeComboKey(showId, song);
+    if (state.comboMeta && Object.prototype.hasOwnProperty.call(state.comboMeta, key)) {
+        return (getComboMeta(showId, song).highlight || '').trim();
+    }
+    return (snapshot || '').trim();
+}
+
+// 备注快照回写：歌单里改/清备注时，把排期任务里那份快照一起更新，
+// 免得歌单删掉这首歌之后，回退用的快照还是很久以前那段文案。
+function syncTaskHighlightSnapshots(showId, songs, highlight) {
+    const list = Array.isArray(songs) ? songs : [songs];
+    const songSet = new Set(list.filter(Boolean).map(s => String(s).trim()));
+    if (songSet.size === 0 || !state.schedules) return;
+    Object.keys(state.schedules).forEach(dateStr => {
+        (state.schedules[dateStr] || []).forEach(task => {
+            if (task && task.showId === showId && songSet.has(String(task.song || '').trim())) {
+                task.highlightSnapshot = highlight || '';
+            }
+        });
+    });
+}
+
 function copySingleTaskSnippet(dateStr, taskId) {
     const task = (state.schedules[dateStr] || []).find(t => t.id === taskId);
     if (!task) return;
-    const meta = getComboMeta(task.showId, task.song);
-    const hl = meta.highlight || task.highlightSnapshot;
+    const hl = resolveTaskHighlight(task.showId, task.song, task.highlightSnapshot);
     const songDisplay = formatSongWithRequestTag(task.showId, task.song);
     const text = `${priorityCopyPrefix(task.showId, task.song)}【${dateStr} 发布】${task.showTitle} - ${songDisplay}${hl ? `｜亮点：${hl}` : ''}`;
     copyToClipboard(text);
@@ -601,8 +626,7 @@ function copyUpcomingScheduleSummary() {
     dates.forEach(d => {
         lines.push(`📅 ${d}（${getWeekdayLabel(d)}）：`);
         state.schedules[d].forEach((t, idx) => {
-            const meta = getComboMeta(t.showId, t.song);
-            const hl = meta.highlight || t.highlightSnapshot;
+            const hl = resolveTaskHighlight(t.showId, t.song, t.highlightSnapshot);
             const songDisplay = formatSongWithRequestTag(t.showId, t.song);
             lines.push(`   ${priorityCopyPrefix(t.showId, t.song)}${idx + 1}. ${t.showTitle} - ${songDisplay}${hl ? `（亮点：${hl}）` : ''}`);
         });
@@ -2119,6 +2143,7 @@ async function saveCurrentSongHighlight() {
     const isPriority = document.getElementById('notes-priority-checkbox').checked;
 
     updateComboMeta(showId, song, { highlight, isPriority });
+    syncTaskHighlightSnapshots(showId, song, highlight);
     await saveState();
 
     collapseSingleSongEditor();
@@ -2324,6 +2349,7 @@ async function bulkClearNotesHighlights() {
     if (!ok) return;
 
     songs.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
+    syncTaskHighlightSnapshots(showId, songs, '');
     await saveState();
 
     exitNotesSelectMode(true);
@@ -2367,6 +2393,7 @@ async function clearAllNotesHighlights() {
     if (!ok) return;
 
     list.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
+    syncTaskHighlightSnapshots(showId, list, '');
     await saveState();
 
     exitNotesSelectMode(true);
@@ -4195,11 +4222,11 @@ async function confirmRenameSong(scope) {
 // =====================================================================
 function setCalSubMode(mode) {
     state.calSubMode = mode;
+    // 激活态只切一个类，字号 / 颜色全交给 CSS 与初始标记：
+    // 以前这里会重写整串 className（还带着旧的 px-2.5 / text-[13px]），
+    // 点一次标签就把 index.html 里 12.5px 的排版覆盖回去
     document.querySelectorAll('.cal-submode-btn').forEach(btn => {
-        const active = btn.dataset.calsub === mode;
-        btn.className = active
-            ? 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1.5 transition'
-            : 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1.5 transition';
+        btn.classList.toggle('is-active', btn.dataset.calsub === mode);
     });
 
     const tlEl = document.getElementById('cal-timeline-subview');
@@ -4288,7 +4315,7 @@ function renderPublishTimelineView() {
                 const meta = getComboMeta(item.showId, item.song);
                 const isFull = meta.status === 'full';
                 const isClip = meta.status === 'clip';
-                const hl = meta.highlight || item.highlightSnapshot;
+                const hl = resolveTaskHighlight(item.showId, item.song, item.highlightSnapshot);
                 const songDisplay = formatSongWithRequestTag(item.showId, item.song);
 
                 const statusPill = isFull
@@ -5135,6 +5162,7 @@ async function confirmDraftSongFromPicker(selectedSong) {
                 ? `${prevMeta.highlight}；${directNote}`
                 : directNote;
             updateComboMeta(showId, selectedSong, { highlight: merged, isPriority: isPri || prevMeta.isPriority });
+            syncTaskHighlightSnapshots(showId, selectedSong, merged);
             await saveState();
             renderNotesSavedHighlightsList();
             updateDrawMetrics();
@@ -5204,6 +5232,7 @@ function applyDraftToStateObject(showId, draft) {
         ? `${prevMeta.highlight}；${note}`
         : (note || prevMeta.highlight);
     updateComboMeta(showId, song, { highlight: merged, isPriority: true });
+    syncTaskHighlightSnapshots(showId, song, merged);
 }
 
 async function saveSingleDraftItem(idx) {
@@ -5516,7 +5545,14 @@ function computeSeparatedSongStats(dim, winKey) {
         list.forEach(item => {
             if (!item || !item.song) return;
             const meta = getComboMeta(item.showId, item.song);
-            const effectiveType = meta.status || item.logType || '';
+            // 口径与时间轴 / 月历保持一致：状态是 full/clip 就用状态，
+            // 否则看补录记录里的 logType，两者都不是才落下（以前写成
+            // `meta.status || item.logType`，而 status 永远返回 'pending'，
+            // logType 这段永远走不到，只写了 logType 的补录就被漏算了）
+            const lt = item.logType;
+            const effectiveType = (meta.status === 'full' || meta.status === 'clip')
+                ? meta.status
+                : ((lt === 'full' || lt === 'clip') ? lt : meta.status);
             if (effectiveType !== dim) return;
 
             countedComboKeys.add(makeComboKey(item.showId, item.song));
@@ -5531,8 +5567,11 @@ function computeSeparatedSongStats(dim, winKey) {
         });
     });
 
-    // 若 comboMeta 里已有 clip/full 状态但尚未在 schedules 中计入，补计 1 次，避免漏算
+    // 若 comboMeta 里已有 clip/full 状态但尚未在 schedules 中计入，补计 1 次，避免漏算。
+    // 这些记录没有任何日期字段，所以只在「全部」窗口补计——以前的写法会把很久以前的
+    // 状态硬塞进「近7天」。
     Object.entries(state.comboMeta || {}).forEach(([k, meta]) => {
+        if (cutoff) return;
         if (!meta || meta.status !== dim) return;
         if (countedComboKeys.has(k)) return;
         const { song } = parseComboKey(k);
@@ -5559,7 +5598,11 @@ function renderPublishStatsView() {
     if (headingEl) headingEl.textContent = `${dimLabel} · ${viewLabel}（${winLabel}）`;
 
     const subEl = document.getElementById('stats-panel-sub');
-    if (subEl) subEl.textContent = `仅统计「${statsDimension === 'full' ? '完整' : '片段'}」维度`;
+    if (subEl) {
+        const dimText = `仅统计「${statsDimension === 'full' ? '完整' : '片段'}」维度`;
+        // 非「全部」窗口不补计无日期的状态记录，这里说明一句，免得数字变小被当成漏算
+        subEl.textContent = statsWindowKey === 'all' ? dimText : `${dimText} · 无排期日期的记录未计入`;
+    }
 
     const rows = computeSeparatedSongStats(statsDimension, statsWindowKey);
     if (!rows.length) {

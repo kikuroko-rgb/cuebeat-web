@@ -594,15 +594,15 @@
         <section id="view-calendar" class="tab-view hidden flex-1 flex flex-col gap-3">
             <div class="bg-white rounded-2xl p-1.5 border border-sage-border shadow-soft flex items-center justify-between gap-2 shrink-0">
                 <div class="grid grid-cols-3 gap-1 bg-sage-tint p-0.5 rounded-xl flex-1">
-                    <button onclick="setCalSubMode('timeline')" data-calsub="timeline" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('timeline')" data-calsub="timeline" class="cal-submode-btn is-active py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
                         <i data-lucide="list-ordered" class="w-3.5 h-3.5"></i>
                         <span>时间轴</span>
                     </button>
-                    <button onclick="setCalSubMode('month')" data-calsub="month" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('month')" data-calsub="month" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
                         <i data-lucide="calendar-days" class="w-3.5 h-3.5"></i>
                         <span>月历</span>
                     </button>
-                    <button onclick="setCalSubMode('stats')" data-calsub="stats" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('stats')" data-calsub="stats" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
                         <i data-lucide="bar-chart-3" class="w-3.5 h-3.5"></i>
                         <span>发布统计</span>
                     </button>
@@ -652,13 +652,13 @@
 
                     <div class="flex flex-wrap items-center gap-3 text-[13px] text-sage-muted bg-sage-tint/80 px-3 py-1.5 rounded-xl">
                         <span class="flex items-center gap-1 font-bold text-emeraldok">
-                            <span class="w-2 h-2 rounded-full bg-emeraldok"></span>整·已发整曲
+                            <span class="w-2 h-2 rounded-full bg-emeraldok"></span>已发整曲
                         </span>
                         <span class="flex items-center gap-1 font-bold text-sky-600">
-                            <span class="w-2 h-2 rounded-full bg-sky-500"></span>片·已发片段
+                            <span class="w-2 h-2 rounded-full bg-sky-500"></span>已发片段
                         </span>
                         <span class="flex items-center gap-1 font-bold text-amberwarm-dark">
-                            <span class="w-2 h-2 rounded-full bg-amberwarm"></span>排·排期/待发
+                            <span class="w-2 h-2 rounded-full bg-amberwarm"></span>排期·待发
                         </span>
                     </div>
 

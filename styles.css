@@ -1068,8 +1068,9 @@ nav .bg-forest {
     box-shadow: 0 3px 10px rgba(223, 107, 78, 0.22) !important;
 }
 
-/* 排期日程大卡片：有排期的日子用更清晰的边框与顶部日期条区分 */
-#schedule-board-list > div {
+/* 排期日程大卡片：有排期的日子用更清晰的边框与顶部日期条区分
+   拖拽落点卡除外——它的珊瑚浅底由 .sched-drop-target 给，不能再被这里的白底压掉 */
+#schedule-board-list > div:not(.sched-drop-target) {
     background-color: #FFFFFF !important;
     border-color: #DCE5DF !important;
     box-shadow: 0 2px 8px rgba(20, 46, 34, 0.035) !important;
@@ -1178,4 +1179,24 @@ nav .bg-forest {
 #setlist-songs-list [data-setlist-song].bg-sky-50\/55 {
     background-color: #F4F7F6 !important;
     border-color: #D5E0DC !important;
+}
+
+/* =====================================================================
+   发布日历的子视图标签（时间轴 / 月历 / 发布统计）
+   状态只由一个 .is-active 类驱动，JS 不再重写整串 class —— 以前每点一次
+   标签都会被覆盖回旧的 px-2.5 / 13px，把缩短标签的排版收益吃掉
+   ===================================================================== */
+.cal-submode-btn {
+    color: #5A6B62;
+    font-weight: 700;
+    cursor: pointer;
+}
+.cal-submode-btn:hover {
+    color: #1D4735;
+}
+.cal-submode-btn.is-active {
+    background-color: #1D4735;
+    color: #FFFFFF;
+    font-weight: 800;
+    box-shadow: 0 1px 2px rgba(20, 46, 34, 0.12);
 }
