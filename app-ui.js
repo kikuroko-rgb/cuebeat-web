@@ -184,8 +184,9 @@ function switchMainTab(tabName) {
         exitSetlistSelectMode(true);
     }
 
-    // 离开排期页就退出排期的多选，底条（含撤销条）跟着收起来
+    // 离开排期页就退出排期的多选 / 排序，底条（含撤销条）跟着收起来
     if (tabName !== 'schedule') {
+        if (schedSortMode) toggleSchedSortMode(false);
         if (schedSelectMode) exitSchedSelectMode();
         if (schedUndoSnapshot) {
             schedUndoSnapshot = null;
@@ -408,6 +409,31 @@ function renderFocusBannerAndInventory() {
     }
 }
 
+// 排期顺序：优先级数字小的在前（1 最优先），没设优先级的排最后；
+// 同一档再看排序模式里拖出来的手动顺序 manualOrder，最后按歌名拼音首字母
+function getSchedTaskRank(task) {
+    const r = Number(getComboMeta(task.showId, task.song).rank) || 0;
+    return (r >= 1 && r <= 5) ? r : 0;
+}
+
+// manualOrder 存在 task 上（不是 comboMeta）：顺序是「这一天这张卡」的，不跨日期共享
+function getSchedTaskManualOrder(task) {
+    const n = Number(task && task.manualOrder);
+    return (Number.isFinite(n) && n >= 0) ? n : Infinity;
+}
+
+function sortSchedTasks(tasks) {
+    return tasks.slice().sort((a, b) => {
+        const ra = getSchedTaskRank(a) || 99;
+        const rb = getSchedTaskRank(b) || 99;
+        if (ra !== rb) return ra - rb;
+        const oa = getSchedTaskManualOrder(a);
+        const ob = getSchedTaskManualOrder(b);
+        if (oa !== ob) return oa < ob ? -1 : 1;
+        return String(a.song).localeCompare(String(b.song), 'zh-Hans-CN');
+    });
+}
+
 function renderScheduleWorkspaceBoard() {
     renderFocusBannerAndInventory();
     const container = document.getElementById('schedule-board-list');
@@ -461,11 +487,12 @@ function renderScheduleWorkspaceBoard() {
                 const rowsArr = [];
                 const notesArr = [];
 
-                tasks.forEach(task => {
+                sortSchedTasks(tasks).forEach(task => {
                     const meta = getComboMeta(task.showId, task.song);
                     const isFull = meta.status === 'full';
                     const hl = resolveTaskHighlight(task.showId, task.song, task.highlightSnapshot);
                     const isOverdue = isScheduleTaskOverdue(dateStr, meta);
+                    const rankNum = (Number(meta.rank) >= 1 && Number(meta.rank) <= 5) ? Number(meta.rank) : 0;
 
                     const isSpecial = isShowSpecialSong(task.showId, task.song);
                     const reqInfo = isSpecial ? null : getShowRequestInfo(task.showId, task.song);
@@ -487,15 +514,17 @@ function renderScheduleWorkspaceBoard() {
                     const isPicked = schedSelectedKeys.has(schedKey);
 
                     rowsArr.push(`
-                        <div data-sched-task="${escapeHtml(task.id)}" data-sched-date="${dateStr}" onclick="schedRowClick(event, '${dateStr}', '${task.id}')" class="sched-task ${rowCls}${donePopCls}${schedSelectMode ? ' sched-task-selectable' : ''}${isPicked ? ' is-picked' : ''}">
+                        <div data-sched-task="${escapeHtml(task.id)}" data-sched-date="${dateStr}" data-sched-rank="${rankNum}" onclick="schedRowClick(event, '${dateStr}', '${task.id}')" class="sched-task ${rowCls}${donePopCls}${schedSelectMode ? ' sched-task-selectable' : ''}${schedSortMode ? ' sched-task-sortable' : ''}${isPicked ? ' is-picked' : ''}">
                             <div class="flex items-center justify-between gap-2">
+                                ${schedSortMode ? '<span class="sched-sort-handle" aria-hidden="true"><i data-lucide="grip-vertical" class="w-3.5 h-3.5"></i></span>' : ''}
                                 ${schedSelectMode ? `<span class="sched-pick-circle${isPicked ? ' is-on' : ''}">${isPicked ? SETLIST_STATUS_DONE_SVG : ''}</span>` : ''}
-                                <div class="min-w-0 flex-1 flex items-center gap-1 flex-nowrap overflow-hidden">
+                                <div class="min-w-0 flex-1 self-stretch cursor-pointer active:bg-[#EDF3EF] flex items-center gap-1 flex-nowrap overflow-hidden">
+                                    ${rankNum ? `<span class="sched-rank-badge" title="优先级 ${rankNum}（数字越小越靠前）">${rankNum}</span>` : ''}
                                     ${isOverdue ? '<span class="sched-badge sched-badge-overdue shrink-0">逾期</span>' : ''}
                                     <span class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[36%] min-w-0 shrink-0">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
                                     <span class="flex items-center gap-[3px] min-w-0">
                                         ${catBeforeHtml}
-                                        <span onclick="event.stopPropagation(); if(!schedSelectMode) openSongQuickCardModal('${escapeJs(task.showId)}', '${escapeJs(task.song)}');" title="点击弹出小卡片" class="text-[13px] sm:text-[15px] font-extrabold truncate cursor-pointer hover:underline ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
+                                        <span class="text-[13px] sm:text-[15px] font-extrabold truncate hover:underline ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
                                         ${catAfterHtml}
                                     </span>
                                 </div>
@@ -504,7 +533,7 @@ function renderScheduleWorkspaceBoard() {
                                     <div class="sched-status-group shrink-0${schedSelectMode ? ' is-muted' : ''}">
                                         ${SCHED_STATUS_OPTS.map(o => {
                                             const on = meta.status === o.key;
-                                            const label = (on && o.key === 'full') ? SETLIST_STATUS_DONE_SVG : o.label;
+                                            const label = (on && o.key === 'full') ? SETLIST_STATUS_DONE_SVG : (SCHED_KEY_LABEL[o.key] || o.label);
                                             return `<button type="button" onclick="tapSchedStatusKey('${dateStr}', '${task.id}', '${o.key}')" title="${o.title}" class="sched-status-key ${o.cls}${on ? ' is-on' : ''}">${label}</button>`;
                                         }).join('')}
                                     </div>
@@ -624,7 +653,7 @@ function copyUpcomingScheduleSummary() {
     const lines = [];
     dates.forEach(d => {
         lines.push(`📅 ${d}（${getWeekdayLabel(d)}）：`);
-        state.schedules[d].forEach((t, idx) => {
+        sortSchedTasks(state.schedules[d]).forEach((t, idx) => {
             const hl = resolveTaskHighlight(t.showId, t.song, t.highlightSnapshot);
             const songDisplay = formatSongWithRequestTag(t.showId, t.song);
             lines.push(`   ${priorityCopyPrefix(t.showId, t.song)}${idx + 1}. ${t.showTitle} - ${songDisplay}${hl ? `（亮点：${hl}）` : ''}`);
@@ -1026,11 +1055,37 @@ async function tapSchedStatusKey(dateStr, taskId, key) {
 // 删完 6 秒内可撤销（按原下标插回原位）
 // =====================================================================
 let schedSelectMode = false;
+let schedSortMode = false;   // 排序模式：不用长按即可拖动，同日调顺序 / 跨日改期
 let schedSelectedKeys = new Set();
 let schedUndoSnapshot = null;
 let schedUndoTimer = null;
 
 function schedSelectionKey(dateStr, taskId) { return `${dateStr}::${taskId}`; }
+
+function syncSchedSortToggleBtn() {
+    const btn = document.getElementById('sched-sort-toggle-btn');
+    if (btn) {
+        btn.classList.toggle('on', schedSortMode);
+        btn.title = schedSortMode ? '退出排序' : '拖动排序 / 快速改期';
+        btn.innerHTML = schedSortMode
+            ? '<i data-lucide="check" class="w-3 h-3"></i><span class="hidden sm:inline">完成</span>'
+            : '<i data-lucide="arrow-up-down" class="w-3 h-3"></i><span class="hidden sm:inline">排序</span>';
+    }
+    const hint = document.getElementById('sched-sort-hint');
+    if (hint) hint.classList.toggle('hidden', !schedSortMode);
+    if (window.lucide) lucide.createIcons();
+}
+
+// 排序 · 多选互斥：同一行上的手势不能有两套语义
+function toggleSchedSortMode(force) {
+    const next = (typeof force === 'boolean') ? force : !schedSortMode;
+    if (next === schedSortMode) return;
+    schedSortMode = next;
+    if (next && schedSelectMode) toggleSchedSelectMode(false);
+    syncSchedSortToggleBtn();
+    renderScheduleWorkspaceBoard();
+    if (next) showToast('排序模式：拖动调顺序，拖到别的日期就是改期', 'info');
+}
 
 function syncSchedSelectToggleBtn() {
     const btn = document.getElementById('sched-select-toggle-btn');
@@ -1049,9 +1104,13 @@ function toggleSchedSelectMode(force) {
     schedSelectMode = next;
     schedSelectedKeys.clear();
     if (next) {
-        // 进多选时收掉上一条撤销条，避免两条并排
+        // 进多选时收掉上一条撤销条，避免两条并排；并退出排序（手势互斥）
         schedUndoSnapshot = null;
         if (schedUndoTimer) { clearTimeout(schedUndoTimer); schedUndoTimer = null; }
+        if (schedSortMode) {
+            schedSortMode = false;
+            syncSchedSortToggleBtn();
+        }
     }
     syncSchedSelectToggleBtn();
     renderScheduleWorkspaceBoard();
@@ -1208,15 +1267,26 @@ let scheduleDragBound = false;
 // 长按拖动判定：按住 SCHED_LONG_PRESS_MS 才浮起；期间位移超过容差就当作滚动
 const SCHED_LONG_PRESS_MS = 380;
 const SCHED_DRAG_TOLERANCE_PX = 14;
+const SCHED_TAP_TOLERANCE_PX = 10;       // 超过这个位移就不算「轻点」，不开小卡片
+const SCHED_SORT_DRAG_START_PX = 6;      // 排序模式下位移 6px 就起拖，不用长按
 let scheduleDragRaf = null;
 let scheduleDragTouchBlocker = null;
 
 // 按住即锁定手势：按下瞬间把该行 touch-action 设 none，阻止浏览器抢走手势
 let schedulePressRow = null;        // 当前被按住的那一行
+let schedulePressAt = 0;            // 按下时刻，用来判「轻点 vs 长按」
+let schedulePressMoved = false;     // 这次按下是否已经移动过（滚动 / 拖动）
 let scheduleScrollOrigin = 0;       // 按下时的页面滚动位置
 let scheduleScrollStartY = 0;       // 按下的 Y，用来算手动滚动距离
 let scheduleManualScroll = false;   // 已判定为「想滚动」，改由我们手动滚页面
 let schedulePressGuardTimer = null; // 兜底：pointerup/cancel 丢失时也要解锁
+
+// 松手后浏览器还会补发一次 click。凡是「这次按下不是轻点」的情况（滚动 / 拖动 / 长按），
+// 一律在 capture 阶段吃掉这次 click，保证小卡片只在真正的轻点时打开。
+let schedClickSuppressUntil = 0;
+function suppressSchedClick(ms) {
+    schedClickSuppressUntil = Date.now() + (ms || 450);
+}
 
 // 松手 / 取消时统一解锁，避免 touch-action: none 残留导致那一行再也划不动
 function releasePressLock() {
@@ -1262,6 +1332,14 @@ function bindScheduleBoardDrag() {
     if (scheduleDragBound) return;
     scheduleDragBound = true;
 
+    // capture 阶段先吃掉长按后补发的 click（比行内 onclick 更早）
+    document.addEventListener('click', e => {
+        if (Date.now() < schedClickSuppressUntil) {
+            e.stopPropagation();
+            e.preventDefault();
+        }
+    }, true);
+
     document.addEventListener('pointerdown', handleSchedulePointerDown);
     document.addEventListener('pointermove', handleSchedulePointerMove, { passive: false });
     document.addEventListener('pointerup', handleSchedulePointerUp);
@@ -1283,6 +1361,8 @@ function handleSchedulePointerDown(e) {
     // 按住即锁定：手指落下的这一刻就掐断浏览器对该手势的滚动接管
     row.style.touchAction = 'none';
     schedulePressRow = row;
+    schedulePressAt = Date.now();
+    schedulePressMoved = false;
     scheduleScrollOrigin = window.scrollY || 0;
     scheduleScrollStartY = e.clientY;
 
@@ -1299,16 +1379,39 @@ function handleSchedulePointerDown(e) {
 }
 
 function handleSchedulePointerMove(e) {
+    // 0) 排序模式：位移 6px 就起拖，不等长按（这一模式就是为「快捷改日期」准备的）
+    if (schedSortMode && !scheduleDrag && scheduleDragTimer && scheduleDragStart) {
+        const sdx = e.clientX - scheduleDragStart.x;
+        const sdy = e.clientY - scheduleDragStart.y;
+        if (Math.hypot(sdx, sdy) > SCHED_SORT_DRAG_START_PX) {
+            schedulePressMoved = true;
+            clearTimeout(scheduleDragTimer);
+            scheduleDragTimer = null;
+            const row = schedulePressRow;
+            const sx = scheduleDragStart.x;
+            const sy = scheduleDragStart.y;
+            if (row) beginScheduleDrag(row, sx, sy);
+            if (scheduleDrag) {
+                e.preventDefault();
+                updateScheduleDragGhost(e.clientX, e.clientY);
+            }
+        }
+        return;   // 排序模式不判滚动，页面滚动交给日期卡抬头 / 行间空隙
+    }
+
     // 1) 还在长按等待期：位移超过容差 → 判定为「想滚动」
     if (scheduleDragTimer) {
         const dx = e.clientX - scheduleDragStart.x;
         const dy = e.clientY - scheduleDragStart.y;
         if (Math.hypot(dx, dy) > SCHED_DRAG_TOLERANCE_PX) {
+            schedulePressMoved = true;
             clearTimeout(scheduleDragTimer);
             scheduleDragTimer = null;
             scheduleDragStart = null;
             // 浏览器已被锁住，滚动得我们自己来（保持 touch-action: none）
             scheduleManualScroll = true;
+            // 判成滚动的这一次，松手补发的 click 也必须吃掉，否则小卡片会先弹出来
+            suppressSchedClick(600);
             // 不 return：切模式的这一次位移也要立刻滚出去，否则手指会「吞掉」一截
         } else {
             return;
@@ -1329,22 +1432,57 @@ function handleSchedulePointerMove(e) {
     updateScheduleDragGhost(e.clientX, e.clientY);
 }
 
-function handleSchedulePointerUp(e) {
+// 轻点开小卡片：从行上反查任务，不再依赖行内 onclick（click 会晚到、还会被吃掉）
+function openQuickCardForRow(row) {
+    if (!row) return;
+    const dateStr = row.dataset.schedDate;
+    const taskId = row.dataset.schedTask;
+    const task = (state.schedules[dateStr] || []).find(t => t.id === taskId);
+    if (!task) return;
+    openSongQuickCardModal(task.showId, task.song);
+}
+
+async function handleSchedulePointerUp(e) {
+    const heldMs = Date.now() - schedulePressAt;
+
+    // 1) 还在等长按：这次是「轻点 / 手抖 / 滚动」
     if (scheduleDragTimer) {
         clearTimeout(scheduleDragTimer);
         scheduleDragTimer = null;
+        const start = scheduleDragStart;
         scheduleDragStart = null;
+        const moved = schedulePressMoved || Boolean(start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SCHED_TAP_TOLERANCE_PX);
+        const row = schedulePressRow || (e.target && e.target.closest ? e.target.closest('[data-sched-task]') : null);
+        const isTap = !moved && heldMs < SCHED_LONG_PRESS_MS;
         releasePressLock();
+
+        // 多选模式：轻点要冒泡给行上的 schedRowClick 去勾选，不能拦
+        if (schedSelectMode) return;
+
+        suppressSchedClick(450);
+        if (isTap) openQuickCardForRow(row);
         return;
     }
+
+    // 2) 没浮起也没计时器：按钮 / 非行区域 / 多选，什么都不做，
+    //    也绝不能在这里抑制 click —— 否则片段/整曲这些按钮会点不动
     if (!scheduleDrag) {
         releasePressLock();
         return;
     }
+
+    // 3) 已浮起：收尾（跨日改期 / 同档调顺序）
     const d = scheduleDrag;
     const to = d.targetDate;
+    const ids = d.sortOrderIds;
+    const changed = d.sortChanged;
+    const song = d.task ? d.task.song : '';
     cleanupScheduleDrag();
-    if (to) moveScheduleTaskToDate(d.fromDate, d.taskId, to);
+    if (to) {
+        moveScheduleTaskToDate(d.fromDate, d.taskId, to);
+    } else if (schedSortMode && changed && Array.isArray(ids)) {
+        commitSchedSortOrder(d.fromDate, ids, song);
+    }
 }
 
 function beginScheduleDrag(row, x, y) {
@@ -1371,6 +1509,8 @@ function beginScheduleDrag(row, x, y) {
     scheduleDrag = {
         taskId, fromDate, task, ghost, row,
         targetDate: '',
+        sortOrderIds: null,   // 排序模式：松手后该写进去的同档顺序（含自己）
+        sortChanged: false,
         offsetX: x - rect.left,
         offsetY: y - rect.top,
         lastX: x, lastY: y
@@ -1405,10 +1545,78 @@ function updateScheduleDragGhost(x, y) {
     const card = hit ? hit.closest('[data-sched-date]') : null;
     const to = card && card.dataset.schedDate !== scheduleDrag.fromDate ? card.dataset.schedDate : '';
 
-    if (to === scheduleDrag.targetDate) return;
-    scheduleDrag.targetDate = to;
-    document.querySelectorAll('.sched-drop-target').forEach(el => el.classList.remove('sched-drop-target'));
-    if (to) card.classList.add('sched-drop-target');
+    if (to !== scheduleDrag.targetDate) {
+        scheduleDrag.targetDate = to;
+        document.querySelectorAll('.sched-drop-target').forEach(el => el.classList.remove('sched-drop-target'));
+        if (to && card) card.classList.add('sched-drop-target');
+    }
+
+    // 排序模式：拖在别的日期卡上就是改期；拖在同一天里则是同档调顺序
+    if (!schedSortMode) return;
+    if (to) {
+        clearSchedSortMarks();
+        scheduleDrag.sortOrderIds = null;
+        scheduleDrag.sortChanged = false;
+        return;
+    }
+    updateScheduleSortHint(x, y);
+}
+
+// 同一档（同 data-sched-rank，同一天）的行，按 DOM 顺序 —— DOM 顺序就是当前显示顺序
+function getSchedRankSiblings(row) {
+    if (!row || !row.parentElement) return row ? [row] : [];
+    const rank = row.dataset.schedRank || '0';
+    return Array.prototype.slice.call(row.parentElement.querySelectorAll('[data-sched-task]'))
+        .filter(r => r.dataset.schedDate === row.dataset.schedDate && (r.dataset.schedRank || '0') === rank);
+}
+
+function clearSchedSortMarks() {
+    document.querySelectorAll('.sched-sort-before, .sched-sort-after')
+        .forEach(el => el.classList.remove('sched-sort-before', 'sched-sort-after'));
+}
+
+// 插入线 + 预演顺序：插到哪一行前面（追到末尾则挂在最后一行下面）
+function updateScheduleSortHint(x, y) {
+    const d = scheduleDrag;
+    if (!d) return;
+    const group = getSchedRankSiblings(d.row);
+    const others = group.filter(r => r !== d.row);
+    clearSchedSortMarks();
+    if (others.length === 0) {
+        d.sortOrderIds = null;
+        d.sortChanged = false;
+        return;
+    }
+
+    let beforeEl = null;
+    for (let i = 0; i < others.length; i++) {
+        const b = others[i].getBoundingClientRect();
+        if (y < b.top + b.height / 2) { beforeEl = others[i]; break; }
+    }
+    if (beforeEl) beforeEl.classList.add('sched-sort-before');
+    else others[others.length - 1].classList.add('sched-sort-after');
+
+    const ids = others.map(r => r.dataset.schedTask);
+    let idx = beforeEl ? ids.indexOf(beforeEl.dataset.schedTask) : ids.length;
+    if (idx < 0) idx = ids.length;
+    ids.splice(idx, 0, d.taskId);
+
+    d.sortOrderIds = ids;
+    d.sortChanged = ids.indexOf(d.taskId) !== group.indexOf(d.row);
+}
+
+// 把预演顺序写成 manualOrder（0..n-1），优先级仍然由 rank 主导，这里只管同档内部
+async function commitSchedSortOrder(dateStr, ids, song) {
+    const arr = state.schedules[dateStr];
+    if (!Array.isArray(arr) || !Array.isArray(ids) || ids.length === 0) return;
+    let n = 0;
+    ids.forEach(id => {
+        const t = arr.find(x => x.id === id);
+        if (t) t.manualOrder = n++;
+    });
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    showToast(`已保存《${song}》所在档的顺序`, 'success');
 }
 
 // 页面滚动发生在 window 上（#schedule-board-list 不限高、没有 overflow），
@@ -1461,6 +1669,9 @@ function cleanupScheduleDrag() {
     releasePressLock();
     document.querySelectorAll('.sched-drop-target').forEach(el => el.classList.remove('sched-drop-target'));
     document.querySelectorAll('.sched-dragging').forEach(el => el.classList.remove('sched-dragging'));
+    clearSchedSortMarks();
+    // 浮起过就说明这次是拖动，松手后的 click 一律吃掉，不弹小卡片
+    suppressSchedClick(700);
 }
 
 function cancelScheduleDrag() {
@@ -2867,6 +3078,10 @@ const SCHED_STATUS_OPTS = [
     { key: 'full', label: '整', title: '已发整曲', cls: 'is-full' }
 ];
 
+// 排期卡行内空间小，片/整 单独一个字太含糊；只有排期卡用两字版，
+// 歌单页状态浮层（setlist-status-menu-item）仍用上面的单字，避免菜单变宽
+const SCHED_KEY_LABEL = { pending: '未', insufficient: '缺', clip: '片段', full: '整曲' };
+
 // 打钩那一下要给这一行放动画：渲染前记下歌名，渲染后立刻清掉
 let setlistDoneAnimSong = null;
 
@@ -3182,16 +3397,45 @@ async function setSongQuickCardSchedule(target) {
     const { showId, song } = activeQuickCardContext;
     if (!showId || !song || !target) return;
 
+    // 只有「今天/明天/后天」三个 chip 支持同日再点取消；日期框选回同一天仍只提示，不当开关
+    const isChip = target === 'today' || target === 'tomorrow' || target === 'afterTomorrow';
     const todayStr = getTodayStr();
     const toDate = target === 'today'
         ? todayStr
-        : (target === 'tomorrow' ? addDaysToDateStr(todayStr, 1) : target);
+        : (target === 'tomorrow'
+            ? addDaysToDateStr(todayStr, 1)
+            : (target === 'afterTomorrow' ? addDaysToDateStr(todayStr, 2) : target));
     if (!/^\d{4}-\d{2}-\d{2}$/.test(toDate)) return;
 
     const hit = findAnyScheduledEntry(showId, song);
     if (hit && hit.date === toDate) {
-        showToast(`《${song}》已经排在 ${scheduleShortDate(toDate)}`, 'info');
+        if (!isChip) {
+            showToast(`《${song}》已经排在 ${scheduleShortDate(toDate)}`, 'info');
+            openSongQuickCardModal(showId, song);
+            return;
+        }
+
+        // chip 同日再点 = 取消这天排期
+        // 已发布的不能删记录：统计是按排期日期数次数，删了这次发布就凭空消失
+        const metaNow = getComboMeta(showId, song);
+        const published = hit.task.logType === 'clip' || hit.task.logType === 'full'
+            || metaNow.status === 'clip' || metaNow.status === 'full';
+        if (published) {
+            showToast(`《${song}》已标为已发，先在「发布状态」里撤销，才能取消排期`, 'warning');
+            openSongQuickCardModal(showId, song);
+            return;
+        }
+
+        const removedDate = hit.date;
+        removeScheduleTaskFromDate(removedDate, hit.task.id);
+        setSongScheduledDate(showId, song, '');
+        await saveState();
+        renderSetlistView();
+        renderScheduleWorkspaceBoard();
+        renderCalendarView();
+        updateDrawMetrics();
         openSongQuickCardModal(showId, song);
+        showToast(`《${song}》已从 ${scheduleShortDate(removedDate)} 移除排期`, 'success');
         return;
     }
 
@@ -3335,14 +3579,18 @@ function openSongQuickCardModal(showId, song) {
         noteInp.value = (meta.highlight || '').trim();
     }
 
+    syncSongQuickCardRankKeys(meta);
+
     // 排期日期：已排就显示 MM/DD + 相对说法，未排就写「未排期」
     const todayStr = getTodayStr();
     const tomorrowStr = addDaysToDateStr(todayStr, 1);
+    const dayAfterStr = addDaysToDateStr(todayStr, 2);
     const schedHit = findAnyScheduledEntry(showId, song);
     const schedValEl = document.getElementById('sqc-sched-value');
     const schedInputEl = document.getElementById('sqc-sched-input');
     const todayChip = document.getElementById('sqc-sched-today');
     const tomorrowChip = document.getElementById('sqc-sched-tomorrow');
+    const afterChip = document.getElementById('sqc-sched-after');
 
     if (schedValEl) {
         if (schedHit) {
@@ -3359,6 +3607,7 @@ function openSongQuickCardModal(showId, song) {
     if (schedInputEl) schedInputEl.value = schedHit ? schedHit.date : '';
     if (todayChip) todayChip.classList.toggle('is-current', Boolean(schedHit) && schedHit.date === todayStr);
     if (tomorrowChip) tomorrowChip.classList.toggle('is-current', Boolean(schedHit) && schedHit.date === tomorrowStr);
+    if (afterChip) afterChip.classList.toggle('is-current', Boolean(schedHit) && schedHit.date === dayAfterStr);
 
     // 发布状态四档：只给当前档填色
     document.querySelectorAll('[data-sqc-status]').forEach(btn => {
@@ -3377,6 +3626,32 @@ function closeSongQuickCardModal() {
     const modal = document.getElementById('song-quick-card-modal');
     if (modal) modal.classList.add('hidden');
     activeQuickCardContext = { showId: '', song: '' };
+}
+
+// 优先级 1-5：只决定排期板里的先后，不碰 status / isPriority 星标
+function syncSongQuickCardRankKeys(meta) {
+    const m = meta || (activeQuickCardContext.showId
+        ? getComboMeta(activeQuickCardContext.showId, activeQuickCardContext.song)
+        : null);
+    const cur = m ? (Number(m.rank) || 0) : 0;
+    document.querySelectorAll('[data-sqc-rank]').forEach(btn => {
+        btn.classList.toggle('is-on', Number(btn.dataset.sqcRank) === cur);
+    });
+}
+
+async function setSongQuickCardRank(n) {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song) return;
+    const rank = Number(n) || 0;
+    if (rank < 1 || rank > 5) return;
+
+    const cur = Number(getComboMeta(showId, song).rank) || 0;
+    const next = cur === rank ? 0 : rank;   // 再点同一个数字 = 取消
+    updateComboMeta(showId, song, { rank: next });
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    syncSongQuickCardRankKeys();
+    showToast(next ? `《${song}》优先级设为 ${next}，排期里往前提` : `《${song}》已取消优先级`, 'success');
 }
 
 async function toggleSongQuickCardStar() {

@@ -199,21 +199,25 @@
                         </div>
                     </div>
 
-                    <div class="flex items-center gap-1.5 shrink-0">
-                        <button onclick="openBackfillModalForDate(getTodayStr())" class="px-2.5 py-1.5 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[13px] font-bold flex items-center gap-1 transition cursor-pointer">
+                    <div class="flex items-center gap-1 shrink-0">
+                        <button onclick="openBackfillModalForDate(getTodayStr())" class="px-2 py-1 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[12px] font-bold flex items-center gap-1 transition cursor-pointer">
                             <i data-lucide="search" class="w-3 h-3"></i>
                             <span class="hidden sm:inline">搜歌排期</span>
                         </button>
-                        <button onclick="copyUpcomingScheduleSummary()" class="px-2.5 py-1.5 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[13px] font-bold flex items-center gap-1 transition cursor-pointer">
+                        <button onclick="copyUpcomingScheduleSummary()" class="px-2 py-1 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[12px] font-bold flex items-center gap-1 transition cursor-pointer">
                             <i data-lucide="copy" class="w-3 h-3"></i>
                             <span class="hidden sm:inline">复制排期</span>
                         </button>
-                        <button onclick="toggleFocusShowsDrawer()" id="focus-edit-btn" class="px-3 py-1.5 rounded-full bg-[#E1EDE2] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#93B79F] text-[13px] font-extrabold flex items-center gap-1 transition cursor-pointer">
+                        <button onclick="toggleFocusShowsDrawer()" id="focus-edit-btn" class="px-2 py-1 rounded-full bg-[#E1EDE2] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#93B79F] text-[12px] font-extrabold flex items-center gap-1 transition cursor-pointer">
                             <i data-lucide="sliders-horizontal" class="w-3 h-3"></i>
                             <span>选场次</span>
                         </button>
-                        <button onclick="toggleSchedSelectMode()" id="sched-select-toggle-btn" title="多选删除排期" class="px-2.5 py-1.5 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[13px] font-extrabold flex items-center gap-1 transition cursor-pointer">
-                            <i data-lucide="list-checks" class="w-3.5 h-3.5"></i>
+                        <button onclick="toggleSchedSortMode()" id="sched-sort-toggle-btn" title="拖动排序 / 快速改期" class="px-2 py-1 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[12px] font-extrabold flex items-center gap-1 transition cursor-pointer">
+                            <i data-lucide="arrow-up-down" class="w-3 h-3"></i>
+                            <span class="hidden sm:inline">排序</span>
+                        </button>
+                        <button onclick="toggleSchedSelectMode()" id="sched-select-toggle-btn" title="多选删除排期" class="px-2 py-1 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] hover:text-white text-[#2D6A4F] border border-[#D5DFD9] text-[12px] font-extrabold flex items-center gap-1 transition cursor-pointer">
+                            <i data-lucide="list-checks" class="w-3 h-3"></i>
                             <span class="hidden sm:inline">多选</span>
                         </button>
                     </div>
@@ -315,6 +319,11 @@
                         </button>
                     </div>
                 </div>
+            </div>
+
+            <!-- 排序模式提示：只在点开「排序」后出现 -->
+            <div id="sched-sort-hint" class="hidden text-[11.5px] font-bold text-[#1D4735] bg-[#EDF3EF] border border-[#C9DCD0] rounded-xl px-2.5 py-1.5 leading-snug">
+                排序中：按住行上下拖动调顺序（同优先级才互换），拖到别的日期卡上就是改期，不用长按。
             </div>
 
             <!-- 连续排期日程流 -->
@@ -1409,19 +1418,29 @@
                 <div class="flex items-center gap-1.5">
                     <button type="button" id="sqc-sched-today" onclick="setSongQuickCardSchedule('today')" class="sqc-sched-chip">今天</button>
                     <button type="button" id="sqc-sched-tomorrow" onclick="setSongQuickCardSchedule('tomorrow')" class="sqc-sched-chip">明天</button>
+                    <button type="button" id="sqc-sched-after" onclick="setSongQuickCardSchedule('afterTomorrow')" class="sqc-sched-chip">后天</button>
                     <input type="date" id="sqc-sched-input" onchange="setSongQuickCardSchedule(this.value)" title="点这里挑具体日期" class="sqc-sched-input flex-1 min-w-0">
                 </div>
             </div>
 
-            <!-- 发布状态：四档直点，与标题同一行（不再单独占一行） -->
-            <div class="flex items-center gap-2">
-                <span class="text-[11.5px] font-bold text-sage-ink shrink-0">发布状态</span>
-                <div class="grid grid-cols-4 gap-1 flex-1 min-w-0">
-                    <button type="button" data-sqc-status="pending" onclick="setSongQuickCardStatus('pending')" class="sqc-status-key">待发</button>
-                    <button type="button" data-sqc-status="clip" onclick="setSongQuickCardStatus('clip')" class="sqc-status-key">片段</button>
-                    <button type="button" data-sqc-status="full" onclick="setSongQuickCardStatus('full')" class="sqc-status-key">整曲</button>
-                    <button type="button" data-sqc-status="insufficient" onclick="setSongQuickCardStatus('insufficient')" class="sqc-status-key">素材不足</button>
+            <!-- 优先级：1-5，数字越小排期越靠前，同档按歌名首字母；再点同一数字取消 -->
+            <div class="sqc-rank-row">
+                <span class="sqc-rank-label">优先级</span>
+                <div class="sqc-rank-grid">
+                    <button type="button" data-sqc-rank="1" onclick="setSongQuickCardRank(1)" title="数字越小越靠前" class="sqc-rank-key">1</button>
+                    <button type="button" data-sqc-rank="2" onclick="setSongQuickCardRank(2)" title="数字越小越靠前" class="sqc-rank-key">2</button>
+                    <button type="button" data-sqc-rank="3" onclick="setSongQuickCardRank(3)" title="数字越小越靠前" class="sqc-rank-key">3</button>
+                    <button type="button" data-sqc-rank="4" onclick="setSongQuickCardRank(4)" title="数字越小越靠前" class="sqc-rank-key">4</button>
+                    <button type="button" data-sqc-rank="5" onclick="setSongQuickCardRank(5)" title="数字越小越靠前" class="sqc-rank-key">5</button>
                 </div>
+            </div>
+
+            <!-- 发布状态：四档直点，顺序与 SCHED_STATUS_OPTS 一致，无标题占满整行 -->
+            <div class="sqc-status-grid">
+                <button type="button" data-sqc-status="pending" onclick="setSongQuickCardStatus('pending')" class="sqc-status-key">未发</button>
+                <button type="button" data-sqc-status="insufficient" onclick="setSongQuickCardStatus('insufficient')" class="sqc-status-key">缺失</button>
+                <button type="button" data-sqc-status="clip" onclick="setSongQuickCardStatus('clip')" class="sqc-status-key">片段</button>
+                <button type="button" data-sqc-status="full" onclick="setSongQuickCardStatus('full')" class="sqc-status-key">整曲已发</button>
             </div>
 
             <!-- 星标已收进标题行右侧图标；改名入口整块删除 -->

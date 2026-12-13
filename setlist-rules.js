@@ -22,7 +22,8 @@ function getComboMeta(showId, songName) {
         snoozeUntil: raw.snoozeUntil || null,
         isSnoozed,
         highlight: raw.highlight || '',
-        isPriority: Boolean(raw.isPriority)
+        isPriority: Boolean(raw.isPriority),
+        rank: Number(raw.rank) || 0
     };
 }
 
