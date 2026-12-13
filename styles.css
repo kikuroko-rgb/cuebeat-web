@@ -2,6 +2,7 @@ html, body {
     min-height: 100dvh;
     background-color: #F6F8F7;
     color: #16221C;
+    font-size: 15px;
     -webkit-tap-highlight-color: transparent;
 }
 ::-webkit-scrollbar {
@@ -35,7 +36,7 @@ html, body {
     flex-wrap: wrap;
     align-content: flex-start;
     gap: 6px;
-    max-height: 60px;
+    max-height: 68px;
     overflow: hidden;
 }
 /* 宽屏下抽屉贴紧居中主工作台左缘滑出，窄屏贴屏幕左边滑出 */
@@ -47,16 +48,1134 @@ html, body {
         left: max(0px, calc(50vw - 24rem));
     }
 }
-
-/* 曲目明细双竖列网格（窄屏单列，宽屏左右双竖列） */
+/* 双竖列双栏独立流式布局：左右两列各自按内容高度排布，互不影响隔壁 */
 .setlist-two-col-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
 }
 @media (min-width: 640px) {
     .setlist-two-col-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 6px 8px;
+        flex-direction: row;
+        align-items: flex-start;
+        gap: 10px;
     }
+}
+.setlist-col-column {
+    flex: 1 1 0%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+}
+
+/* 方案 B：28px 加大圆角方钮（4 个并排） */
+.setlist-status-group-b {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+.setlist-status-btn-b {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #5A6B62;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s ease;
+    cursor: pointer;
+}
+.setlist-status-btn-b:hover {
+    border-color: #2D6A4F;
+    color: #16221C;
+}
+/* 四档状态配色：行内单按钮 / 浮层选项 / 旧版四按钮共用一套 */
+.setlist-status-btn-b.active-pending,
+.setlist-status-current.active-pending,
+.setlist-status-menu-item.active-pending {
+    background-color: #1B4332;
+    border-color: #1B4332;
+    color: #FFFFFF;
+}
+.setlist-status-btn-b.active-clip,
+.setlist-status-current.active-clip,
+.setlist-status-menu-item.active-clip {
+    background-color: #0284C7;
+    border-color: #0284C7;
+    color: #FFFFFF;
+}
+.setlist-status-btn-b.active-full,
+.setlist-status-current.active-full,
+.setlist-status-menu-item.active-full {
+    background-color: #16A34A;
+    border-color: #16A34A;
+    color: #FFFFFF;
+}
+.setlist-status-btn-b.active-insufficient,
+.setlist-status-current.active-insufficient,
+.setlist-status-menu-item.active-insufficient {
+    background-color: #E11D48;
+    border-color: #E11D48;
+    color: #FFFFFF;
+}
+
+/* 状态合一：行内只留一个「当前状态」按钮（占位从 124px 降到 34px） */
+.setlist-status-current {
+    width: 34px;
+    height: 26px;
+    border-radius: 8px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #5A6B62;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+}
+.setlist-status-current:hover {
+    border-color: #2D6A4F;
+}
+
+/* 状态浮层：fixed 定位，贴在按钮下方 */
+.setlist-status-menu {
+    position: fixed;
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 12px;
+    background-color: #FFFFFF;
+    border: 1px solid #D5DFD9;
+    box-shadow: 0 12px 28px rgba(27, 67, 50, 0.18);
+}
+.setlist-status-menu.hidden {
+    display: none;
+}
+.setlist-status-menu-item {
+    width: 38px;
+    height: 34px;
+    border-radius: 9px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #5A6B62;
+    font-size: 13px;
+    font-weight: 800;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+}
+.setlist-status-menu-item:active {
+    transform: scale(0.94);
+}
+/* 优先发：浮层里的第五项，是独立开关（可与任意发布状态共存），不是第五种状态 */
+.setlist-status-menu-item.active-priority {
+    background-color: #E76F51;
+    border-color: #E76F51;
+    color: #FFFFFF;
+}
+.setlist-status-menu-item.wide {
+    width: auto;
+    min-width: 38px;
+    padding: 0 9px;
+}
+.setlist-status-menu-sep {
+    width: 1px;
+    height: 20px;
+    flex: none;
+    margin: 0 1px;
+    background-color: #D5DFD9;
+}
+/* 行内序号：优先曲用珊瑚底白字强调，取代原来的 🔥 表情 */
+.setlist-num-priority {
+    background-color: #E76F51 !important;
+    color: #FFFFFF !important;
+}
+
+/* 优先发星标：状态按钮左边，空星=未标记，实心珊瑚星=已标记，点一下切换 */
+.setlist-star-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #A9B8AF;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition: color 0.15s, transform 0.15s;
+    -webkit-tap-highlight-color: transparent;
+}
+.setlist-star-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+}
+.setlist-star-btn svg path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+.setlist-star-btn:hover {
+    color: #E76F51;
+}
+.setlist-star-btn:active {
+    transform: scale(0.86);
+}
+.setlist-star-btn.on {
+    color: #E76F51;
+}
+.setlist-star-btn.on svg path {
+    fill: currentColor;
+}
+
+/* 多选条上的「优先」按钮：全选皆优先时反转成珊瑚实心 */
+.setlist-select-pri-btn.on,
+.setlist-select-pri-btn.on:hover {
+    background-color: #E76F51 !important;
+    color: #FFFFFF !important;
+}
+
+/* ===== 分组配色层级：单场限定最强（琥珀黄）→ 点歌第二层（蓝）→ 常规最淡 ===== */
+/* 单场限定【最强调】：沉稳琥珀黄底 + 古铜边 + 左侧 3px 深金条，任何发布状态都不掉色 */
+.setlist-row-special {
+    background-color: #F6E7B6;
+    border-color: #A87C2A;
+    box-shadow: inset 3px 0 0 #8C6516;
+}
+/* 点歌【次强调】：浅蓝底 + 中蓝边 + 左侧 2px 蓝条（比限定细一号，层级一眼分得开） */
+.setlist-row-request {
+    background-color: #DEE9F7;
+    border-color: #8FAAC9;
+    box-shadow: inset 2px 0 0 #5C82AF;
+}
+/* 常规【普通】：中性极淡底，不抢戏（片段/排除仍按状态换色） */
+.setlist-row-regular {
+    background-color: #F5F7F4;
+    border-color: #D5DFD9;
+}
+/* 常规里打了星标（优先）的曲目：淡绿填充 + 绿描边，比常规底色深一点点就好 */
+.setlist-row-regular-priority {
+    background-color: #E1EDE2;
+    border-color: #93B79F;
+}
+/* 点歌「点N」角标：深蓝底白字，是设置方位/网选的入口，也是整行最重的小色块 */
+.setlist-req-badge {
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid #23405C;
+    background-color: #2F5273;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.45;
+    flex: none;
+}
+.setlist-req-badge:active {
+    transform: scale(0.94);
+}
+/* 方位 / 网选角标：有值才出现，没写就不占位；统一深底白字 */
+.setlist-req-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 18px;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid #3D6087;
+    background-color: #4A6E9A;
+    color: #FFFFFF;
+    font-size: 10.5px;
+    font-weight: 800;
+    flex: none;
+}
+/* 网选：深青底白字，避开深绿(状态键)/珊瑚(星标)/深蓝(点歌)三者 */
+.setlist-req-tag.is-online {
+    background-color: #1A6B62;
+    border-color: #0E544F;
+    color: #FFFFFF;
+}
+
+/* 点歌方位 / 网选设置面板：点「点N」角标弹出 */
+.request-meta-menu {
+    position: fixed;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 8px;
+    border-radius: 12px;
+    background-color: #FFFFFF;
+    border: 1px solid #D5DFD9;
+    box-shadow: 0 12px 28px rgba(27, 67, 50, 0.18);
+}
+.request-meta-menu.hidden {
+    display: none;
+}
+.request-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.request-meta-label {
+    width: 24px;
+    font-size: 11px;
+    font-weight: 800;
+    color: #5A6B62;
+    flex: none;
+}
+.request-meta-opt {
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border-radius: 8px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #5A6B62;
+    font-size: 12px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+}
+.request-meta-opt.wide {
+    width: auto;
+    padding: 0 9px;
+}
+.request-meta-opt:active {
+    transform: scale(0.94);
+}
+.request-meta-opt.on {
+    background-color: #1B4332;
+    border-color: #1B4332;
+    color: #FFFFFF;
+}
+
+/* 「亮点」tab 行首拖拽把手：按住即可上下拖动重排 */
+.hl-drag-handle {
+    width: 13px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #B6C4BB;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: grab;
+    touch-action: none;
+    -webkit-tap-highlight-color: transparent;
+}
+.hl-drag-handle svg {
+    width: 7px;
+    height: 13px;
+    display: block;
+}
+.hl-drag-handle:active {
+    cursor: grabbing;
+    color: #2D6A4F;
+}
+/* 拖动中：原行半透明下沉，落点行左侧/右侧亮一条珊瑚线 */
+.hl-dragging {
+    opacity: 0.5;
+}
+.hl-drop-before {
+    box-shadow: inset 2.5px 0 0 #E76F51;
+}
+.hl-drop-after {
+    box-shadow: inset -2.5px 0 0 #E76F51;
+}
+
+/* 多选态：给列表补底部留白，最后几行不会被「已选 N 首」条压住 */.setlist-list-pb {
+    padding-bottom: 4rem;
+}
+
+/* 方案 9：行内备注改为多行小字（无底无框），最多 3 行后省略 */
+.setlist-note-scheme8 {
+    margin-top: 3px;
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    color: #5A6B62;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.5;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+    white-space: normal;
+    word-break: break-word;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    transition: color 0.15s ease;
+}
+.setlist-note-scheme8:hover {
+    color: #16221C;
+}
+/* 方案 2：亮点录入框（12px 紧凑字号 + 1.45 宽松行高 + 自适应长高，上限 260px 内部滚动） */
+.voice-highlight-textarea-s2 {
+    font-size: 12px;
+    line-height: 1.45;
+    min-height: 76px;
+    max-height: 260px;
+    overflow-y: auto;
+    resize: none;
+}
+/* 选歌弹窗顶部高精度候选胶囊区：最多显示 3 行，溢出隐藏 */
+.modal-guess-three-rows {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 6px;
+    max-height: 98px;
+    overflow: hidden;
+}
+/* 当日记录 1·2·3 统一输入框排版（方案一：字号 12.5px、字重 400 细于标题） */
+.notes-unified-input {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 12.5px !important;
+    font-weight: 400 !important;
+    line-height: 1.5 !important;
+    color: #26342D;
+}
+.notes-unified-input::placeholder {
+    font-weight: 400;
+    color: #7D8E85;
+}
+/* v16 命中 vs 疑似（方案 3 色系：命中强调 > 疑似弱化） */
+.match-hit-pill {
+    background: #D8EFE3 !important;
+    color: #143628 !important;
+    border: 1.5px solid #2D6A4F !important;
+    font-weight: 800 !important;
+}
+.match-suspect-pill {
+    background: #F5F6F5 !important;
+    color: #7D8C84 !important;
+    border: 1px solid #E2E7E4 !important;
+    font-weight: 700 !important;
+    cursor: pointer;
+}
+.match-suspect-pill:hover {
+    background: #EBF0ED !important;
+    color: #3A4B42 !important;
+}
+
+/* 总结强调框（已整理） vs 随笔弱化抽屉（默认收起，有内容亮红点） */
+.summary-accent-box {
+    background: #E7F4EC;
+    border: 1.5px solid #2D6A4F;
+    border-radius: 14px;
+}
+.casual-muted-drawer {
+    background: #F5F7F6;
+    border: 1px solid #DCE4DF;
+    border-radius: 12px;
+}
+.unread-red-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #E76F51;
+    display: inline-block;
+    flex-shrink: 0;
+}
+
+/* 场次歌单行尾右键/长按排期轻标与注字细体 */
+.schedule-date-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border-radius: 7px;
+    background: #E7F4EC;
+    border: 1px solid #2D6A4F;
+    color: #143628;
+    font-size: 11px;
+    font-weight: 700;
+}
+.setlist-note-fine {
+    font-size: 12px !important;
+    font-weight: 400 !important;
+    line-height: 1.45 !important;
+}
+
+/* 歌单页长按选歌：避免 iOS 长按触发文本选择 / 放大镜，也避免 Android 长按弹出系统菜单 */
+#setlist-songs-list [data-setlist-song] {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    user-select: none;
+}
+#setlist-songs-list [data-setlist-row] {
+    touch-action: manipulation;
+    cursor: pointer;
+}
+
+/* 多选态：行首勾选圈 + 选中描边（保留原行底色与布局，不动状态键） */
+.setlist-pick-circle {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 1.5px solid #C9D6CE;
+    background: #FFFFFF;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: transparent;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.setlist-pick-circle.on {
+    background: #1B4332;
+    border-color: #1B4332;
+    color: #FFFFFF;
+}
+.setlist-row-picked {
+    outline: 1.5px solid #1B4332;
+    outline-offset: 1px;
+}
+/* 当日记录动态：长按多选，勾选圈复用歌单页那套 */
+[data-notes-row] {
+    -webkit-touch-callout: none;
+}
+.notes-row-picked {
+    background-color: #E7F4EC !important;
+    box-shadow: inset 0 0 0 1.5px #1B4332;
+}
+
+/* 搜歌弹窗：勾选态（描边 + 淡底，不动状态配色与布局） */
+[data-bf-show].bf-picked {
+    outline: 2px solid #E76F51;
+    outline-offset: -1px;
+    background-color: #FDEDE8 !important;
+}
+[data-bf-show].bf-picked [data-bf-chip-name] {
+    color: #B3402A !important;
+    font-weight: 900;
+}
+[data-bf-show].bf-picked [data-bf-badge] {
+    color: #B3402A !important;
+}
+
+/* 已选面板里的歌曲胶囊：白底红边，点 × 移出 */
+.bf-pick-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    padding: 2px 2px 2px 8px;
+    border-radius: 9999px;
+    background: #FFFFFF;
+    border: 1px solid #E76F51;
+    color: #B3402A;
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.5;
+    transition: background 0.12s ease, border-color 0.12s ease;
+    cursor: pointer;
+}
+.bf-pick-chip:hover {
+    background: #FDEDE8;
+}
+.bf-pick-chip-name {
+    max-width: 8.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.bf-pick-chip-x {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    border-radius: 9999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #E76F51;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 900;
+    line-height: 1;
+}
+
+/* 排期板长按拖动改期：允许纵向滚动，但禁止文本选中 / iOS 长按放大镜 */
+[data-sched-task] {
+    touch-action: pan-y;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    -moz-user-select: none;
+    user-select: none;
+}
+.sched-dragging {
+    opacity: 0.35;
+    filter: grayscale(0.3);
+}
+.sched-drag-ghost {
+    position: fixed;
+    z-index: 80;
+    margin: 0;
+    pointer-events: none;
+    transform: rotate(1.5deg) scale(1.02);
+    box-shadow: 0 14px 32px rgba(27, 67, 50, 0.24);
+    border-radius: 12px;
+    opacity: 0.97;
+}
+.sched-drop-target {
+    outline: 2px solid #E76F51;
+    outline-offset: 2px;
+    background-color: #FDF0EC !important;
+}
+
+/* ===== 排期日期：从歌名后挪到右侧操作区（星标左边），白底描边比淡绿小字醒目 ===== */
+.setlist-date-badge {
+    height: 22px;
+    padding: 0 5px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    border: 1px solid #C9D6CF;
+    background-color: #FFFFFF;
+    color: #2F5D4A;
+    font-size: 11.5px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.2px;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+/* ===== 一键打钩：勾键弹一下 + 行内绿光闪一下，给出「划掉了」的手感 ===== */
+@keyframes setlist-done-key-pop {
+    0%   { transform: scale(0.8); }
+    55%  { transform: scale(1.18); }
+    100% { transform: scale(1); }
+}
+@keyframes setlist-done-row-flash {
+    0%   { background-color: #CBE8D3; border-color: #7FB08C; }
+    100% { background-color: rgba(0, 0, 0, 0); border-color: rgba(0, 0, 0, 0); }
+}
+.setlist-done-pop {
+    animation: setlist-done-row-flash 0.46s ease-out;
+}
+.setlist-done-pop .setlist-status-current {
+    animation: setlist-done-key-pop 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .setlist-done-pop,
+    .setlist-done-pop .setlist-status-current {
+        animation: none !important;
+    }
+}
+@media (max-width: 420px) {
+    .setlist-date-badge { height: 20px; padding: 0 4px; font-size: 10.5px; }
+}
+
+/* =============================================================
+   排期工作台：整页一个中性底色，优先压一层极淡暖橙
+   分类只靠歌名前的角标（限定琥珀 / 点歌深蓝），四档决定状态键
+   ============================================================= */
+
+/* 顶部模式徽章：白底描边，比原来一片浅绿更清爽 */
+.sched-mode-badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: #FFFFFF;
+    border: 1px solid #D5DFD9;
+    color: #2D6A4F;
+    font-size: 11.5px;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.sched-mode-badge-muted {
+    background-color: #F5F7F4;
+    color: #7A8A80;
+}
+
+/* 任务卡：整页只有一种中性底色，分类不再染色，色差全部让给歌名前的角标 */
+.sched-task {
+    padding: 6px 10px;
+    border-radius: 12px;
+    border: 1px solid #D5DFD9;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: background-color 0.15s, border-color 0.15s, opacity 0.15s;
+}
+/* 限定 / 点歌 / 常规三档完全同色：卡面不做冷暖倾向，只靠角标分辨 */
+.sched-task-row-special,
+.sched-task-row-request,
+.sched-task-row-regular {
+    background-color: #F5F7F4;
+    border-color: #D5DFD9;
+}
+/* 优先（星标）：压到极低饱和的暖橙，在一排灰白里只是「暖一点点」，不成色块 */
+.sched-task-row-priority {
+    background-color: #FAF0E4;
+    border-color: #EFDCC6;
+}
+/* 逾期：玫红左边条压过一切，底色不动（优先行的橙底照旧保留） */
+.sched-task-row-overdue {
+    box-shadow: inset 3px 0 0 #E11D48;
+    border-color: #E8A6B4;
+}
+.sched-task-row-done {
+    opacity: 0.8;
+}
+
+/* todolist 分类标记：点歌 / 限定回到角标，方位与网选只是角标边上的小字 */
+.sched-tag {
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.1;
+    color: #7A8A80;
+    flex: none;
+    white-space: nowrap;
+}
+.sched-tag-online { color: #1A6B62; }
+/* 与歌单页同名角标同款：深蓝＝点歌，琥珀＝限定，尺寸比标签大一号才像章 */
+.sched-badge-req {
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid #23405C;
+    background-color: #2F5273;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.45;
+}
+.sched-badge-special {
+    padding: 1px 5px;
+    border-radius: 5px;
+    border: 1px solid #8C6516;
+    background-color: #A87C2A;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.45;
+}
+
+/* 逾期仍然保留色块：它是警示，不跟分类标记一起降噪 */
+.sched-badge {
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+.sched-badge-overdue {
+    background-color: #E11D48;
+    border: 1px solid #BE123C;
+    color: #FFFFFF;
+}
+
+/* 发布状态键：未 / 缺 / 片 / 整 四个都摆出来，点哪个就是哪个
+   行里不再放复制/删除图标，键之间因此拉开到 6px，右侧留 4px 不贴边 */
+.sched-status-group {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-right: 4px;
+}
+.sched-status-group.is-muted {
+    opacity: 0.32;
+    pointer-events: none;
+}
+.sched-status-key {
+    width: 26px;
+    height: 22px;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #7A8A80;
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition: transform 0.12s, background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.sched-status-key:hover { border-color: #93B79F; color: #2D6A4F; }
+.sched-status-key:active { transform: scale(0.9); }
+.sched-status-key.is-on.is-pending { background-color: #1B4332; border-color: #1B4332; color: #FFFFFF; }
+.sched-status-key.is-on.is-clip { background-color: #0284C7; border-color: #0284C7; color: #FFFFFF; }
+.sched-status-key.is-on.is-full { background-color: #16A34A; border-color: #16A34A; color: #FFFFFF; }
+.sched-status-key.is-on.is-insufficient { background-color: #E11D48; border-color: #E11D48; color: #FFFFFF; }
+.sched-status-key.is-on:hover { color: #FFFFFF; }
+
+/* 排期卡打钩反馈：和歌单同手感——勾键弹一下，卡底闪一下绿 */
+@keyframes sched-done-key-pop {
+    0%   { transform: scale(0.8); }
+    55%  { transform: scale(1.18); }
+    100% { transform: scale(1); }
+}
+@keyframes sched-done-row-flash {
+    0%   { background-color: #CBE8D3; border-color: #7FB08C; }
+    100% { background-color: rgba(0, 0, 0, 0); border-color: rgba(0, 0, 0, 0); }
+}
+.sched-done-pop {
+    animation: sched-done-row-flash 0.46s ease-out;
+}
+.sched-done-pop .sched-status-key {
+    animation: sched-done-key-pop 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+    .sched-done-pop,
+    .sched-done-pop .sched-status-key {
+        animation: none !important;
+    }
+}
+
+/* =====================================================================
+   排期多选删除：顶部「多选」按钮 + 行内选择圈 + 底部操作条（含撤销）
+   ===================================================================== */
+#sched-select-toggle-btn.on {
+    background-color: #E76F51;
+    border-color: #E76F51;
+    color: #FFFFFF;
+}
+#sched-select-toggle-btn.on:hover {
+    background-color: #D85C40;
+    color: #FFFFFF;
+}
+
+.sched-task-selectable { cursor: pointer; }
+.sched-pick-circle {
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    border: 1.5px solid #BCCCC3;
+    background-color: #FFFFFF;
+    color: #FFFFFF;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    transition: background-color 0.15s, border-color 0.15s;
+}
+.sched-pick-circle.is-on {
+    background-color: #E76F51;
+    border-color: #E76F51;
+}
+.sched-pick-circle svg { width: 10px; height: 10px; }
+
+.sched-task.is-picked {
+    box-shadow: inset 0 0 0 1.5px #E76F51;
+}
+
+#sched-select-bar {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 78px;
+    width: 94%;
+    max-width: 32rem;
+    z-index: 45;
+}
+.sched-select-bar-inner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 16px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    box-shadow: 0 8px 22px rgba(20, 54, 40, 0.18);
+}
+.sched-select-count {
+    margin-right: auto;
+    font-size: 13px;
+    font-weight: 800;
+    color: #2D6A4F;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.sched-select-btn {
+    flex: none;
+    padding: 5px 13px;
+    border-radius: 999px;
+    border: 1px solid #D5DFD9;
+    background-color: #F5F7F4;
+    color: #2D6A4F;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.sched-select-btn:hover { background-color: #E9EEEB; }
+.sched-select-btn-danger {
+    background-color: #E76F51;
+    border-color: #E76F51;
+    color: #FFFFFF;
+}
+.sched-select-btn-danger:hover { background-color: #D85C40; }
+.sched-select-btn-undo {
+    background-color: #16A34A;
+    border-color: #16A34A;
+    color: #FFFFFF;
+}
+.sched-select-btn-undo:hover { background-color: #128A3F; }
+.sched-select-btn.is-disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+
+/* 亮点备注条：和限定同族的淡琥珀 */
+/* 备注：一行米白便签，不跟卡片抢戏；语气比正文弱一档 */
+.sched-hl-line {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: #FBF8EE;
+    border: 1px solid #EDE6D6;
+    color: #6F6455;
+    font-size: 12.5px;
+}
+.sched-hl-line svg { color: #C08552; flex: none; }
+/* 橙底优先行里，米白会跟底色黏在一起，抬一档留出「便签压在纸上」的层次 */
+.sched-task-row-priority .sched-hl-line {
+    background-color: #FFFCF4;
+    border-color: #F2E4CE;
+}
+
+@media (max-width: 420px) {
+    .sched-status-key { width: 23px; height: 20px; font-size: 11px; border-radius: 5px; }
+    .sched-status-group { gap: 3px; padding-right: 2px; }
+    .sched-tag { font-size: 10.5px; }
+    .sched-badge { font-size: 10.5px; padding: 0 4px; }
+    .sched-badge-req,
+    .sched-badge-special { font-size: 10.5px; padding: 0 4px; }
+    .sched-pick-circle { width: 15px; height: 15px; }
+    #sched-select-bar { bottom: 76px; }
+    .sched-select-btn { padding: 5px 11px; font-size: 12.5px; }
+}
+
+
+/* =====================================================================
+   v17 视觉质感精修：降噪留白 · 统一圆角与克制边框 · 增强色彩呼吸感
+   ===================================================================== */
+html, body {
+    background-color: #F4F6F5 !important;
+    color: #18231D !important;
+    letter-spacing: -0.005em;
+}
+
+/* 卡片统一克制边框与轻柔投影，避免生硬灰线 */
+.bg-white.rounded-2xl,
+.bg-white.rounded-3xl,
+.summary-accent-box {
+    box-shadow: 0 2px 10px rgba(20, 46, 34, 0.04) !important;
+}
+
+/* 总结区改用更柔和的浅苔绿底与细腻边线，避免高饱和绿框抢戏 */
+.summary-accent-box {
+    background: #EFF6F1 !important;
+    border: 1px solid #C7DDD0 !important;
+}
+
+/* 歌单行卡片统一留白与更顺滑过渡 */
+#setlist-songs-list [data-setlist-song] {
+    padding: 8px 10px !important;
+    border-radius: 12px !important;
+}
+
+/* 排期板任务卡与日期分组卡更通透清爽 */
+#schedule-board-list > div {
+    border-radius: 16px !important;
+    padding: 10px 12px !important;
+}
+.sched-task {
+    padding: 7px 10px !important;
+    border-radius: 11px !important;
+}
+
+/* 底部导航栏微调：更轻盈的悬浮质感与清晰图标层级 */
+nav .bg-forest {
+    background: linear-gradient(180deg, #1E4937 0%, #16382A 100%) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+/* =====================================================================
+   v18 排期工作台质感精修：强化日期辨识度 · 收敛色块与按钮毛边
+   ===================================================================== */
+.sched-date-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 7px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12.5px;
+    font-weight: 800;
+    letter-spacing: 0.01em;
+    line-height: 1.25;
+}
+.sched-date-pill.is-today {
+    background-color: #FFF1EC;
+    color: #C84B2F;
+    border: 1px solid #F2B8A8;
+}
+.sched-date-pill.is-active {
+    background-color: #E7F2EC;
+    color: #143628;
+    border: 1px solid #B7D3C4;
+}
+.sched-date-pill.is-empty {
+    background-color: #F3F5F4;
+    color: #7D8C83;
+    border: 1px solid #E1E7E4;
+    font-weight: 700;
+}
+
+/* 顶部主推卡与抽签主按钮：去掉过重阴影/光晕，改为干净立体层次 */
+#view-schedule > div:first-child {
+    border-color: #D8E2DC !important;
+    box-shadow: 0 2px 8px rgba(20, 46, 34, 0.04) !important;
+}
+#view-schedule button[onclick="openDrawModalAndRoll()"] {
+    box-shadow: 0 3px 10px rgba(223, 107, 78, 0.22) !important;
+}
+
+/* 排期日程大卡片：有排期的日子用更清晰的边框与顶部日期条区分 */
+#schedule-board-list > div {
+    background-color: #FFFFFF !important;
+    border-color: #DCE5DF !important;
+    box-shadow: 0 2px 8px rgba(20, 46, 34, 0.035) !important;
+}
+#schedule-board-list > div.border-coral\/50 {
+    border-color: #E59A86 !important;
+    box-shadow: 0 3px 12px rgba(223, 107, 78, 0.08) !important;
+}
+
+/* 排期任务行：白底微灰边，歌名更突出，备注条更克制 */
+.sched-task {
+    background-color: #F8FAF9 !important;
+    border-color: #DFE7E2 !important;
+    padding: 8px 10px !important;
+    border-radius: 11px !important;
+}
+.sched-task-row-priority {
+    background-color: #FDF7F0 !important;
+    border-color: #EED8BE !important;
+}
+.sched-hl-line {
+    background-color: #FFFFFF !important;
+    border-color: #E8E2D5 !important;
+    color: #5C554B !important;
+    font-size: 12px !important;
+}
+/* =====================================================================
+   v19 备注与任务清单平行排布：不再塞进单条任务卡内部，单独成平行备注区
+   ===================================================================== */
+.sched-notes-parallel-group {
+    margin-top: 2px;
+    padding: 7px 10px;
+    border-radius: 11px;
+    background-color: #FAFBF9;
+    border: 1px solid #E2E8E4;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.sched-note-parallel-item {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: #4E5B54;
+}
+.sched-note-song-tag {
+    font-weight: 700;
+    color: #2D6A4F;
+    font-size: 11.5px;
+    flex-shrink: 0;
+}
+.sched-note-body {
+    font-weight: 400;
+    color: #3E4B44;
+    word-break: break-word;
+}
+/* =====================================================================
+   v20 场次歌单配色（方案 D · 极致极简单色阶）
+   仅「限定」保留柔和暖杏色强调，其余「点歌 / 常规星标 / 常规」统一低饱和灰绿与纯净白卡
+   ===================================================================== */
+.setlist-row-special {
+    background-color: #F8F0E3 !important;
+    border-color: #DFC59B !important;
+    box-shadow: inset 3px 0 0 #B68324 !important;
+}
+.setlist-row-special .bg-\[\#A87C2A\],
+.setlist-row-special span.rounded.text-white {
+    background-color: #8F6522 !important;
+    color: #FFFFFF !important;
+}
+
+.setlist-row-request {
+    background-color: #F3F6F4 !important;
+    border-color: #D6E0DA !important;
+    box-shadow: none !important;
+}
+.setlist-req-badge {
+    background-color: #586B61 !important;
+    border-color: #485850 !important;
+    color: #FFFFFF !important;
+}
+.setlist-req-tag {
+    background-color: #E4ECE7 !important;
+    border-color: #C7D4CD !important;
+    color: #3E5248 !important;
+}
+.setlist-req-tag.is-online {
+    background-color: #DCE9E3 !important;
+    border-color: #B7CEC3 !important;
+    color: #214B3A !important;
+}
+
+.setlist-row-regular-priority {
+    background-color: #F3F6F4 !important;
+    border-color: #D6E0DA !important;
+}
+
+.setlist-row-regular {
+    background-color: #FFFFFF !important;
+    border-color: #E5EAE7 !important;
+}
+
+/* 常规列表里带「已发片段」的也保持低饱和干净底色，不抢戏 */
+#setlist-songs-list [data-setlist-song].bg-sky-50\/55 {
+    background-color: #F4F7F6 !important;
+    border-color: #D5E0DC !important;
 }

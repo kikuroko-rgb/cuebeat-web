@@ -10,6 +10,12 @@ let state = {
     showRequests: {},   // showId -> [{ song, order, zone, isOnline }] (第二优先：点歌)
     comboMeta: {},
     showNotes: {},
+    showCasualNotes: {},
+    songScheduleDates: {},
+    highlightOrder: {},   // showId -> [songName, ...]（「亮点」tab 的手动排序，只影响该 tab）
+    customSongAliases: {},
+    disabledBuiltinAliases: [],
+    pendingHighlights: {},
     schedules: {},
 
     focusShowIds: [],
@@ -38,6 +44,8 @@ let state = {
     calMonth: new Date().getMonth(),
     selectedCalDate: getTodayStr(),
     backfillModalDate: getTodayStr(),
+    backfillModalShowId: '',   // 搜歌弹窗锁定的场次；'__all__' 表示全部场次（不筛选）
+    backfillManualShowDate: '', // 手动选过场次对应的排期日；换日期即重算默认
     calAddStatusType: 'pending'
 };
 
@@ -63,6 +71,12 @@ async function initApp() {
         state.showRequests = saved.showRequests || {};
         state.comboMeta = saved.comboMeta || {};
         state.showNotes = saved.showNotes || {};
+        state.showCasualNotes = saved.showCasualNotes || {};
+        state.songScheduleDates = saved.songScheduleDates || {};
+        state.highlightOrder = saved.highlightOrder || {};
+        state.customSongAliases = saved.customSongAliases || {};
+        state.disabledBuiltinAliases = Array.isArray(saved.disabledBuiltinAliases) ? saved.disabledBuiltinAliases : [];
+        state.pendingHighlights = saved.pendingHighlights || {};
         state.schedules = saved.schedules || {};
         state.focusShowIds = Array.isArray(saved.focusShowIds) ? saved.focusShowIds : [];
         state.useAllShowsPool = Boolean(saved.useAllShowsPool);
@@ -94,6 +108,13 @@ async function initApp() {
 
     state.targetScheduleDate = getTodayStr();
     document.getElementById('dock-target-date-input').value = state.targetScheduleDate;
+
+    // 历史重复排期一次性合并（幂等，没重复就静默）
+    const mergedDupCount = dedupeAllSchedules();
+    if (mergedDupCount > 0) {
+        saveState();
+        setTimeout(() => showToast(`已合并 ${mergedDupCount} 条重复排期`, 'info'), 700);
+    }
 
     refreshAllViews();
     lucide.createIcons();
@@ -153,7 +174,25 @@ function openHiddenLibraryFromDrawer(subTab = 'excluded') {
 // 底部 4 标签导航（支持切换至隐藏视图 library）
 // =====================================================================
 function switchMainTab(tabName) {
+    if (state.activeMainTab === 'notes' && tabName !== 'notes') {
+        flushPendingHighlightsToDiary(false);
+    }
     state.activeMainTab = tabName;
+
+    // 离开歌单页就退出多选，防止操作条残留在别的页面上
+    if (tabName !== 'setlist' && setlistSelectState.active) {
+        exitSetlistSelectMode(true);
+    }
+
+    // 离开排期页就退出排期的多选，底条（含撤销条）跟着收起来
+    if (tabName !== 'schedule') {
+        if (schedSelectMode) exitSchedSelectMode();
+        if (schedUndoSnapshot) {
+            schedUndoSnapshot = null;
+            if (schedUndoTimer) { clearTimeout(schedUndoTimer); schedUndoTimer = null; }
+            updateSchedSelectBar();
+        }
+    }
 
     document.querySelectorAll('.tab-view').forEach(el => el.classList.add('hidden'));
     document.getElementById(`view-${tabName}`).classList.remove('hidden');
@@ -206,12 +245,12 @@ function renderFocusShowsChips() {
     container.innerHTML = state.shows.map((sh, idx) => {
         const isSelected = !state.useAllShowsPool && state.focusShowIds.includes(sh.id);
         return `
-            <button onclick="toggleFocusShowId('${sh.id}')" class="px-2.5 py-1 rounded-full text-[11px] font-bold border transition flex items-center gap-1 cursor-pointer ${
+            <button onclick="toggleFocusShowId('${sh.id}')" class="px-2.5 py-1 rounded-full text-[13px] font-bold border transition flex items-center gap-1 cursor-pointer ${
                 isSelected
-                    ? 'bg-forest text-white border-forest shadow-2xs'
-                    : 'bg-white text-sage-muted border-sage-border hover:text-sage-ink'
+                    ? 'bg-[#1B4332] text-white border-[#1B4332] shadow-2xs'
+                    : 'bg-[#F5F7F4] text-[#5A6B62] border-[#D5DFD9] hover:text-[#143628]'
             }">
-                <span class="font-mono text-[10px] opacity-80">#${idx + 1}</span>
+                <span class="font-mono text-[11.5px] opacity-80">#${idx + 1}</span>
                 <span>${escapeHtml(sh.title)}</span>
             </button>
         `;
@@ -288,13 +327,13 @@ function renderFocusBannerAndInventory() {
 
     if (state.useAllShowsPool) {
         modeBadge.textContent = '低频全量池';
-        modeBadge.className = 'px-2 py-0.5 rounded-full bg-sage-tint text-sage-muted text-[10px] font-extrabold';
+        modeBadge.className = 'sched-mode-badge sched-mode-badge-muted';
         titleEl.textContent = `全部巡演场次 (${state.shows.length} 场)`;
         if (restoreLink) restoreLink.classList.remove('hidden');
         if (dockMainBtnText) dockMainBtnText.textContent = '全巡演池随机抽一首';
     } else {
         modeBadge.textContent = '当期主推锁定';
-        modeBadge.className = 'px-2 py-0.5 rounded-full bg-forest-mist text-forest text-[10px] font-extrabold';
+        modeBadge.className = 'sched-mode-badge';
         if (restoreLink) restoreLink.classList.add('hidden');
 
         const stationNames = Array.from(new Set(scopeShows.map(s => extractStopStationName(s.title))));
@@ -339,15 +378,15 @@ function renderFocusBannerAndInventory() {
             return `
                 <button type="button" onclick="quickToggleSingleShowFromPill('${sh.id}')" title="点击切换只抽这一场 / 恢复多场" class="px-2.5 py-1.5 rounded-xl border text-left transition flex flex-col gap-1 min-w-[132px] cursor-pointer ${
                     isSingleLocked
-                        ? 'bg-forest-mist border-forest ring-1 ring-forest/20'
-                        : 'bg-sage-tint/80 hover:bg-forest-mist/60 border-sage-border'
+                        ? 'bg-[#E1EDE2] border-[#93B79F] ring-1 ring-[#93B79F]/35'
+                        : 'bg-[#F5F7F4] hover:bg-[#E9EEEB] border-[#D5DFD9]'
                 }">
                     <div class="flex items-center justify-between gap-2 w-full">
-                        <span class="text-[11px] font-extrabold text-sage-ink truncate">${escapeHtml(shortName)}</span>
-                        <span class="text-[11px] font-mono font-bold ${availCount === 0 ? 'text-sage-muted' : 'text-forest'} shrink-0">剩 ${availCount}/${total}</span>
+                        <span class="text-[13px] font-extrabold text-sage-ink truncate">${escapeHtml(shortName)}</span>
+                        <span class="text-[13px] font-mono font-bold ${availCount === 0 ? 'text-[#8C9A92]' : 'text-[#2D6A4F]'} shrink-0">剩 ${availCount}/${total}</span>
                     </div>
                     <div class="w-full h-1 rounded-full bg-white overflow-hidden">
-                        <div class="h-full rounded-full bg-emeraldok transition-all duration-300" style="width: ${pct}%"></div>
+                        <div class="h-full rounded-full bg-[#16A34A] transition-all duration-300" style="width: ${pct}%"></div>
                     </div>
                 </button>
             `;
@@ -378,8 +417,10 @@ function renderScheduleWorkspaceBoard() {
     for (let i = 0; i < 14; i++) {
         dateSet.add(addDaysToDateStr(todayStr, i));
     }
+    // 过去 7 天内还有未发布任务的日期也要露出来：逾期标红 + 可长按拖到后面
+    const overdueCutoff = addDaysToDateStr(todayStr, -7);
     Object.keys(state.schedules).forEach(d => {
-        if (d >= todayStr && Array.isArray(state.schedules[d]) && state.schedules[d].length > 0) {
+        if (Array.isArray(state.schedules[d]) && state.schedules[d].length > 0 && d >= overdueCutoff) {
             dateSet.add(d);
         }
     });
@@ -394,103 +435,123 @@ function renderScheduleWorkspaceBoard() {
         const isTarget = state.targetScheduleDate === dateStr;
 
         const dayBadge = isToday
-            ? '<span class="px-2 py-0.5 rounded-full bg-coral text-white text-[10px] font-extrabold">今天</span>'
+            ? '<span class="px-2 py-0.5 rounded-md bg-coral text-white text-[11px] font-extrabold tracking-wide">今天</span>'
             : (relLabel !== dateStr.slice(5))
-                ? `<span class="px-2 py-0.5 rounded-full bg-forest-mist text-forest text-[10px] font-extrabold">${relLabel}</span>`
-                : '';
+                ? `<span class="px-2 py-0.5 rounded-md bg-[#1B4332] text-white text-[11px] font-bold">${relLabel}</span>`
+                : (tasks.length > 0
+                    ? '<span class="px-1.5 py-0.5 rounded-md bg-[#E1EDE2] text-[#1B4332] text-[11px] font-bold">已排</span>'
+                    : '');
 
         const tasksBodyHtml = tasks.length === 0
             ? `
-                <div class="py-2 px-3 rounded-xl bg-sage-tint/65 border border-dashed border-sage-border flex items-center justify-between gap-2">
-                    <span class="text-xs text-sage-muted">暂无排期（空档）</span>
+                <div class="py-2 px-3 rounded-xl bg-[#F5F7F4]/85 border border-dashed border-[#D5DFD9] flex items-center justify-between gap-2">
+                    <span class="text-[13px] text-[#7A8A80]">暂无排期（空档）</span>
                     <div class="flex items-center gap-1.5 shrink-0">
-                        <button onclick="drawForSpecificDate('${dateStr}')" class="px-2.5 py-1 rounded-full bg-coral-soft hover:bg-coral text-coral hover:text-white text-[11px] font-extrabold flex items-center gap-1 transition cursor-pointer">
+                        <button onclick="drawForSpecificDate('${dateStr}')" class="px-2.5 py-1 rounded-full bg-coral-soft hover:bg-coral text-coral hover:text-white text-[13px] font-extrabold flex items-center gap-1 transition cursor-pointer">
                             <i data-lucide="dices" class="w-3 h-3"></i>
                             <span>抽一首填满</span>
                         </button>
-                        <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2.5 py-1 rounded-full bg-white hover:bg-forest text-forest hover:text-white border border-sage-border text-[11px] font-bold transition cursor-pointer">
+                        <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2.5 py-1 rounded-full bg-white hover:bg-[#2D6A4F] text-[#2D6A4F] hover:text-white border border-[#D5DFD9] text-[13px] font-bold transition cursor-pointer">
                             + 搜歌
                         </button>
                     </div>
                 </div>
             `
-            : tasks.map(task => {
-                const meta = getComboMeta(task.showId, task.song);
-                const isFull = meta.status === 'full';
-                const isClip = meta.status === 'clip';
-                const hl = meta.highlight || task.highlightSnapshot;
-                const songDisplay = formatSongWithRequestTag(task.showId, task.song);
+            : (() => {
+                const rowsArr = [];
+                const notesArr = [];
 
-                const statusTag = isFull
-                    ? '<span class="px-2 py-0.2 rounded-full bg-emeraldok text-white text-[10px] font-extrabold shrink-0">✓ 已整曲</span>'
-                    : isClip
-                        ? '<span class="px-2 py-0.2 rounded-full bg-sky-600 text-white text-[10px] font-extrabold shrink-0">✂ 已片段</span>'
-                        : '<span class="px-2 py-0.2 rounded-full bg-amberwarm text-white text-[10px] font-extrabold shrink-0">待发布</span>';
+                tasks.forEach(task => {
+                    const meta = getComboMeta(task.showId, task.song);
+                    const isFull = meta.status === 'full';
+                    const hl = (meta.highlight || task.highlightSnapshot || '').trim();
+                    const isOverdue = isScheduleTaskOverdue(dateStr, meta);
 
-                return `
-                    <div class="px-2.5 py-1.5 rounded-xl border transition flex flex-col gap-1 ${
-                        isFull
-                            ? 'bg-emeraldok-soft/55 border-emeraldok/25'
-                            : isClip
-                                ? 'bg-sky-50/75 border-sky-200'
-                                : 'bg-sage-tint/75 border-sage-border'
-                    }">
-                        <div class="flex items-center justify-between gap-2">
-                            <div class="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
-                                ${statusTag}
-                                <span class="text-xs sm:text-sm font-extrabold truncate ${isFull ? 'line-through text-sage-muted' : 'text-sage-ink'}">
-                                    ${escapeHtml(task.showTitle)} - ${escapeHtml(songDisplay)}
-                                </span>
-                            </div>
+                    const isSpecial = isShowSpecialSong(task.showId, task.song);
+                    const reqInfo = isSpecial ? null : getShowRequestInfo(task.showId, task.song);
+                    const catBeforeHtml = isSpecial
+                        ? '<span class="sched-badge sched-badge-special shrink-0">限定</span>'
+                        : (reqInfo ? `<span class="sched-badge sched-badge-req shrink-0">点歌${reqInfo.order}</span>` : '');
+                    const catAfterHtml = reqInfo
+                        ? ((reqInfo.zone ? `<span class="sched-tag shrink-0">${escapeHtml(reqInfo.zone)}区</span>` : '')
+                            + (reqInfo.isOnline ? '<span class="sched-tag sched-tag-online shrink-0">网选</span>' : ''))
+                        : '';
 
-                            <div class="flex items-center gap-1 shrink-0">
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${task.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-sky-400'}">
-                                    片段
-                                </button>
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${task.id}', 'full')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-emeraldok'}">
-                                    整曲
-                                </button>
-                                <button onclick="copySingleTaskSnippet('${dateStr}', '${task.id}')" title="复制发布文案" class="p-1 rounded-full bg-white hover:bg-forest hover:text-white text-forest border border-sage-border transition">
-                                    <i data-lucide="copy" class="w-3 h-3"></i>
-                                </button>
-                                <button onclick="removeScheduleTask('${dateStr}', '${task.id}')" title="移除" class="p-1 rounded-full hover:bg-white text-sage-muted hover:text-coral transition">
-                                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                </button>
+                    let rowCls = isSpecial ? 'sched-task-row-special' : (reqInfo ? 'sched-task-row-request' : 'sched-task-row-regular');
+                    if (meta.isPriority) rowCls += ' sched-task-row-priority';
+                    if (isOverdue) rowCls += ' sched-task-row-overdue';
+                    if (meta.status === 'full' || meta.status === 'insufficient') rowCls += ' sched-task-row-done';
+
+                    const donePopCls = (schedDoneAnimTask && schedDoneAnimTask === task.id) ? ' sched-done-pop' : '';
+                    const schedKey = schedSelectionKey(dateStr, task.id);
+                    const isPicked = schedSelectedKeys.has(schedKey);
+
+                    rowsArr.push(`
+                        <div data-sched-task="${escapeHtml(task.id)}" data-sched-date="${dateStr}" onclick="schedRowClick(event, '${dateStr}', '${task.id}')" class="sched-task ${rowCls}${donePopCls}${schedSelectMode ? ' sched-task-selectable' : ''}${isPicked ? ' is-picked' : ''}">
+                            <div class="flex items-center justify-between gap-2">
+                                ${schedSelectMode ? `<span class="sched-pick-circle${isPicked ? ' is-on' : ''}">${isPicked ? SETLIST_STATUS_DONE_SVG : ''}</span>` : ''}
+                                <div class="min-w-0 flex-1 flex items-center gap-1.5 flex-nowrap overflow-hidden">
+                                    ${isOverdue ? '<span class="sched-badge sched-badge-overdue shrink-0">逾期</span>' : ''}
+                                    <span class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[40%] min-w-0 shrink-0">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
+                                    <span class="flex items-center gap-[3px] min-w-0">
+                                        ${catBeforeHtml}
+                                        <span class="text-[13px] sm:text-[15px] font-extrabold truncate ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
+                                        ${catAfterHtml}
+                                    </span>
+                                </div>
+
+                                <div class="flex items-center gap-1 shrink-0">
+                                    <div class="sched-status-group shrink-0${schedSelectMode ? ' is-muted' : ''}">
+                                        ${SCHED_STATUS_OPTS.map(o => {
+                                            const on = meta.status === o.key;
+                                            const label = (on && o.key === 'full') ? SETLIST_STATUS_DONE_SVG : o.label;
+                                            return `<button type="button" onclick="tapSchedStatusKey('${dateStr}', '${task.id}', '${o.key}')" title="${o.title}" class="sched-status-key ${o.cls}${on ? ' is-on' : ''}">${label}</button>`;
+                                        }).join('')}
+                                    </div>
+                                </div>
                             </div>
                         </div>
+                    `);
 
-                        ${hl ? `
-                            <div class="text-[11px] text-amberwarm-dark bg-amberwarm-soft/90 px-2 py-0.5 rounded-lg flex items-center gap-1">
-                                <i data-lucide="flame" class="w-3 h-3 shrink-0 text-coral"></i>
-                                <span class="truncate">${escapeHtml(hl)}</span>
+                    if (hl) {
+                        notesArr.push(`
+                            <div class="sched-note-parallel-item">
+                                <span class="sched-note-song-tag">《${escapeHtml(task.song)}》</span>
+                                <span class="sched-note-body">${escapeHtml(hl)}</span>
                             </div>
-                        ` : ''}
-                    </div>
-                `;
-            }).join('');
+                        `);
+                    }
+                });
+
+                const notesBlockHtml = notesArr.length > 0
+                    ? `<div class="sched-notes-parallel-group">${notesArr.join('')}</div>`
+                    : '';
+
+                return `<div class="flex flex-col gap-1">${rowsArr.join('')}</div>${notesBlockHtml}`;
+            })()
 
         return `
-            <div class="bg-white rounded-2xl px-3 py-2 border transition shadow-soft flex flex-col gap-1.5 ${
+            <div data-sched-date="${dateStr}" class="bg-white rounded-2xl px-3 py-2 border transition shadow-soft flex flex-col gap-1.5 ${
                 isToday
                     ? 'border-coral/50 ring-1 ring-coral/20'
                     : isTarget
-                        ? 'border-forest/45'
-                        : 'border-sage-border'
+                        ? 'border-[#93B79F]'
+                        : 'border-[#D5DFD9]'
             }">
                 <div class="flex items-center justify-between gap-2">
                     <div class="flex items-center gap-2">
-                        <span class="font-mono text-xs sm:text-sm font-extrabold ${isToday ? 'text-coral' : 'text-sage-ink'}">${dateStr.slice(5)}</span>
-                        <span class="text-[11px] font-bold text-sage-muted">${wk}</span>
+                        <span class="sched-date-pill ${isToday ? 'is-today' : (tasks.length > 0 ? 'is-active' : 'is-empty')}">${dateStr.slice(5)}</span>
+                        <span class="text-[12.5px] font-bold ${tasks.length > 0 || isToday ? 'text-[#26382F]' : 'text-[#8B9A91]'}">${wk}</span>
                         ${dayBadge}
                     </div>
 
                     ${tasks.length > 0 ? `
                         <div class="flex items-center gap-1.5">
-                            <button onclick="drawForSpecificDate('${dateStr}')" class="px-2 py-0.5 rounded-full bg-coral-soft hover:bg-coral text-coral hover:text-white text-[10px] font-bold flex items-center gap-0.5 transition">
+                            <button onclick="drawForSpecificDate('${dateStr}')" class="px-2 py-0.5 rounded-full bg-coral-soft hover:bg-coral text-coral hover:text-white text-[11.5px] font-bold flex items-center gap-0.5 transition">
                                 <i data-lucide="dices" class="w-3 h-3"></i>
                                 <span>加抽</span>
                             </button>
-                            <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2 py-0.5 rounded-full bg-sage-tint hover:bg-forest text-forest hover:text-white text-[10px] font-bold transition">
+                            <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2 py-0.5 rounded-full bg-[#F5F7F4] hover:bg-[#2D6A4F] text-[#2D6A4F] hover:text-white border border-[#D5DFD9] text-[11.5px] font-bold transition">
                                 + 搜歌
                             </button>
                         </div>
@@ -506,6 +567,12 @@ function renderScheduleWorkspaceBoard() {
 
     container.innerHTML = html;
     lucide.createIcons();
+    bindScheduleBoardDrag();
+}
+
+// 导出文案用：优先曲在这一行最前加 ※（界面里不再用 🔥）
+function priorityCopyPrefix(showId, song) {
+    return getComboMeta(showId, song).isPriority ? '※' : '';
 }
 
 function copySingleTaskSnippet(dateStr, taskId) {
@@ -514,7 +581,7 @@ function copySingleTaskSnippet(dateStr, taskId) {
     const meta = getComboMeta(task.showId, task.song);
     const hl = meta.highlight || task.highlightSnapshot;
     const songDisplay = formatSongWithRequestTag(task.showId, task.song);
-    const text = `【${dateStr} 发布】${task.showTitle} - ${songDisplay}${hl ? `｜亮点：${hl}` : ''}`;
+    const text = `${priorityCopyPrefix(task.showId, task.song)}【${dateStr} 发布】${task.showTitle} - ${songDisplay}${hl ? `｜亮点：${hl}` : ''}`;
     copyToClipboard(text);
     showToast('已复制该条排期文案！', 'success');
 }
@@ -537,7 +604,7 @@ function copyUpcomingScheduleSummary() {
             const meta = getComboMeta(t.showId, t.song);
             const hl = meta.highlight || t.highlightSnapshot;
             const songDisplay = formatSongWithRequestTag(t.showId, t.song);
-            lines.push(`   ${idx + 1}. ${t.showTitle} - ${songDisplay}${hl ? `（亮点：${hl}）` : ''}`);
+            lines.push(`   ${priorityCopyPrefix(t.showId, t.song)}${idx + 1}. ${t.showTitle} - ${songDisplay}${hl ? `（亮点：${hl}）` : ''}`);
         });
     });
     copyToClipboard(lines.join('\n'));
@@ -566,8 +633,8 @@ function updateQuickDatePills() {
         const key = btn.dataset.quickdate;
         const active = state.targetScheduleDate === map[key];
         btn.className = active
-            ? 'quick-date-pill px-2.5 py-1 rounded-full text-[11px] font-bold bg-forest text-white transition'
-            : 'quick-date-pill px-2.5 py-1 rounded-full text-[11px] font-semibold bg-sage-tint text-sage-muted hover:text-sage-ink transition';
+            ? 'quick-date-pill px-2.5 py-1 rounded-full text-[13px] font-bold bg-[#1B4332] text-white transition'
+            : 'quick-date-pill px-2.5 py-1 rounded-full text-[13px] font-semibold bg-[#F5F7F4] text-[#5A6B62] border border-[#D5DFD9] hover:text-[#143628] transition';
     });
 }
 
@@ -591,8 +658,8 @@ function setDrawMode(mode) {
     document.querySelectorAll('.draw-mode-btn').forEach(btn => {
         const active = btn.dataset.mode === mode;
         btn.className = active
-            ? 'draw-mode-btn py-1.5 px-2 rounded-lg text-[11px] font-bold bg-forest text-white transition'
-            : 'draw-mode-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold text-sage-muted hover:text-sage-ink transition';
+            ? 'draw-mode-btn py-1.5 px-2 rounded-lg text-[13px] font-bold bg-[#1B4332] text-white transition'
+            : 'draw-mode-btn py-1.5 px-2 rounded-lg text-[13px] font-semibold text-[#5A6B62] hover:text-[#143628] transition';
     });
 
     const lockCard = document.getElementById('lock-filter-card');
@@ -739,7 +806,7 @@ function rollInModal() {
                     particleCount: 22,
                     spread: 45,
                     origin: { y: 0.45 },
-                    colors: ['#1B4332', '#E76F51', '#D97706']
+                    colors: ['#1B4332', '#E76F51', '#A87C2A']
                 });
             }
         }
@@ -766,7 +833,7 @@ function renderModalDrawnContent(pick) {
     const badgesBox = document.getElementById('modal-drawn-badges');
     if (meta.status === 'clip') {
         badgesBox.innerHTML = `
-            <span class="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200 text-xs font-extrabold flex items-center gap-1">
+            <span class="px-2.5 py-0.5 rounded-full bg-[#DEE9F7] text-[#2F5273] border border-[#8FAAC9] text-[13px] font-extrabold flex items-center gap-1">
                 <i data-lucide="scissors" class="w-3 h-3"></i>
                 <span>已发过片段（可继续发整曲）</span>
             </span>
@@ -821,7 +888,7 @@ async function confirmScheduleFromModal() {
 
     const songDisplay = formatSongWithRequestTag(pick.showId, pick.song);
     const hlSuffix = meta.highlight ? `｜亮点：${meta.highlight}` : '';
-    copyToClipboard(`【${dateStr} 排期】${pick.showTitle} - ${songDisplay}${hlSuffix}`);
+    copyToClipboard(`${priorityCopyPrefix(pick.showId, pick.song)}【${dateStr} 排期】${pick.showTitle} - ${songDisplay}${hlSuffix}`);
 
     closeDrawResultModal();
     await saveState();
@@ -899,8 +966,205 @@ async function setScheduleTaskComboStatus(dateStr, taskId, targetStatus) {
     showToast(msgMap[nextStatus], nextStatus === 'full' ? 'success' : 'info');
 }
 
+// 旧的循环切换（待发布 → 片段 → 整曲 → 待发布），已被下面的一键打钩取代，保留备用
+async function cycleScheduleTaskStatus(dateStr, taskId) {
+    const tasks = state.schedules[dateStr] || [];
+    const task = tasks.find(t => t.id === taskId);
+    if (!task) return;
+
+    const cur = getComboMeta(task.showId, task.song).status;
+    const next = cur === 'pending' ? 'clip' : (cur === 'clip' ? 'full' : 'pending');
+    await setScheduleTaskComboStatus(dateStr, taskId, next);
+}
+
+// =====================================================================
+// 排期卡状态键：四个都摆出来，点哪个就是哪个（todolist 不要藏）
+// 点当前那一档 = 撤销回「未」；点「整」= 完成，带一下打钩动画
+// =====================================================================
+let schedDoneAnimTask = null;      // 本次渲染要给哪张卡放「划掉」动画
+
+async function tapSchedStatusKey(dateStr, taskId, key) {
+    if (schedSelectMode) return;   // 多选模式下状态键不响应，点行只做勾选
+    const tasks = state.schedules[dateStr] || [];
+    const task = tasks.find(t => t.id === taskId);
+    if (!task) return;
+
+    const cur = getComboMeta(task.showId, task.song).status;
+    // 只有「从未完成变已完成」才放打钩动画，撤销是安静的
+    const willBeFull = (cur !== key) && key === 'full';
+    schedDoneAnimTask = willBeFull ? taskId : null;
+
+    await setScheduleTaskComboStatus(dateStr, taskId, key);
+    schedDoneAnimTask = null;
+}
+
+// =====================================================================
+// 排期多选删除：顶部「多选」进入，点行勾选，底部条批量删
+// 删完 6 秒内可撤销（按原下标插回原位）
+// =====================================================================
+let schedSelectMode = false;
+let schedSelectedKeys = new Set();
+let schedUndoSnapshot = null;
+let schedUndoTimer = null;
+
+function schedSelectionKey(dateStr, taskId) { return `${dateStr}::${taskId}`; }
+
+function syncSchedSelectToggleBtn() {
+    const btn = document.getElementById('sched-select-toggle-btn');
+    if (!btn) return;
+    btn.classList.toggle('on', schedSelectMode);
+    btn.title = schedSelectMode ? '退出多选' : '多选删除排期';
+    btn.innerHTML = schedSelectMode
+        ? '<i data-lucide="check" class="w-3.5 h-3.5"></i><span class="hidden sm:inline">完成</span>'
+        : '<i data-lucide="list-checks" class="w-3.5 h-3.5"></i><span class="hidden sm:inline">多选</span>';
+    if (window.lucide) lucide.createIcons();
+}
+
+function toggleSchedSelectMode(force) {
+    const next = (typeof force === 'boolean') ? force : !schedSelectMode;
+    if (next === schedSelectMode) return;
+    schedSelectMode = next;
+    schedSelectedKeys.clear();
+    if (next) {
+        // 进多选时收掉上一条撤销条，避免两条并排
+        schedUndoSnapshot = null;
+        if (schedUndoTimer) { clearTimeout(schedUndoTimer); schedUndoTimer = null; }
+    }
+    syncSchedSelectToggleBtn();
+    renderScheduleWorkspaceBoard();
+    updateSchedSelectBar();
+}
+
+function exitSchedSelectMode() {
+    toggleSchedSelectMode(false);
+}
+
+function schedRowClick(e, dateStr, taskId) {
+    if (!schedSelectMode) return;
+    if (e) e.stopPropagation();
+    const key = schedSelectionKey(dateStr, taskId);
+    if (schedSelectedKeys.has(key)) schedSelectedKeys.delete(key);
+    else schedSelectedKeys.add(key);
+    const picked = schedSelectedKeys.has(key);
+
+    // 只改这一行，不整块重渲染，滚动位置不动
+    document.querySelectorAll('[data-sched-task]').forEach(row => {
+        if (row.dataset.schedTask !== taskId || row.dataset.schedDate !== dateStr) return;
+        row.classList.toggle('is-picked', picked);
+        const circle = row.querySelector('.sched-pick-circle');
+        if (circle) {
+            circle.classList.toggle('is-on', picked);
+            circle.innerHTML = picked ? SETLIST_STATUS_DONE_SVG : '';
+        }
+    });
+    updateSchedSelectBar();
+}
+
+function updateSchedSelectBar() {
+    const bar = document.getElementById('sched-select-bar');
+    if (!bar) return;
+    const countEl = document.getElementById('sched-select-count');
+    const undoBtn = document.getElementById('sched-select-undo-btn');
+    const cancelBtn = document.getElementById('sched-select-cancel-btn');
+    const delBtn = document.getElementById('sched-select-del-btn');
+    const n = schedSelectedKeys.size;
+
+    if (schedSelectMode) {
+        bar.classList.remove('hidden');
+        undoBtn.classList.add('hidden');
+        cancelBtn.classList.remove('hidden');
+        delBtn.classList.remove('hidden');
+        countEl.textContent = n ? `已选 ${n} 条` : '点选要删除的排期';
+        delBtn.disabled = n === 0;
+        delBtn.classList.toggle('is-disabled', n === 0);
+        return;
+    }
+    if (schedUndoSnapshot) {
+        bar.classList.remove('hidden');
+        undoBtn.classList.remove('hidden');
+        cancelBtn.classList.add('hidden');
+        delBtn.classList.add('hidden');
+        countEl.textContent = `已删除 ${schedUndoSnapshot.items.length} 条`;
+        return;
+    }
+    bar.classList.add('hidden');
+}
+
+async function removeSelectedSchedTasks() {
+    const n = schedSelectedKeys.size;
+    if (!n) return;
+    const ok = await confirmDialog({
+        title: `删除 ${n} 条排期？`,
+        desc: '只从排期表里移除，曲目本身不会从歌单删掉。删完 6 秒内可以撤销。',
+        confirmText: '删除'
+    });
+    if (!ok) return;
+
+    const items = [];
+    schedSelectedKeys.forEach(key => {
+        const cut = key.indexOf('::');
+        const d = key.slice(0, cut);
+        const id = key.slice(cut + 2);
+        const arr = state.schedules[d] || [];
+        const at = arr.findIndex(t => t.id === id);
+        if (at !== -1) items.push({ dateStr: d, index: at, task: arr[at] });
+    });
+
+    const byDate = {};
+    items.forEach(it => { (byDate[it.dateStr] = byDate[it.dateStr] || []).push(it.task.id); });
+    Object.keys(byDate).forEach(d => {
+        state.schedules[d] = (state.schedules[d] || []).filter(t => !byDate[d].includes(t.id));
+        if (!state.schedules[d].length) delete state.schedules[d];
+    });
+
+    schedSelectMode = false;
+    schedSelectedKeys.clear();
+    syncSchedSelectToggleBtn();
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    updateDrawMetrics();
+
+    schedUndoSnapshot = { items };
+    if (schedUndoTimer) clearTimeout(schedUndoTimer);
+    schedUndoTimer = setTimeout(() => {
+        schedUndoTimer = null;
+        schedUndoSnapshot = null;
+        updateSchedSelectBar();
+    }, 6000);
+    updateSchedSelectBar();
+}
+
+async function undoSchedBatchRemove() {
+    if (!schedUndoSnapshot) return;
+    const items = schedUndoSnapshot.items.slice().sort((a, b) => a.index - b.index);
+    items.forEach(it => {
+        if (!state.schedules[it.dateStr]) state.schedules[it.dateStr] = [];
+        const arr = state.schedules[it.dateStr];
+        arr.splice(Math.min(it.index, arr.length), 0, it.task);
+    });
+    const count = items.length;
+    schedUndoSnapshot = null;
+    if (schedUndoTimer) { clearTimeout(schedUndoTimer); schedUndoTimer = null; }
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    updateDrawMetrics();
+    updateSchedSelectBar();
+    showToast(`已恢复 ${count} 条排期`, 'success');
+}
+
 async function removeScheduleTask(dateStr, taskId) {
     if (!state.schedules[dateStr]) return;
+    const task = state.schedules[dateStr].find(t => t.id === taskId);
+
+    const ok = await confirmDialog({
+        title: task ? `移除《${task.song}》的排期？` : '移除这条排期？',
+        desc: task ? `从 ${scheduleShortDate(dateStr)} 的排期里删掉这一条，曲目本身不会被移出歌单。` : '',
+        confirmText: '移除'
+    });
+    if (!ok) return;
+
     state.schedules[dateStr] = state.schedules[dateStr].filter(t => t.id !== taskId);
     if (state.schedules[dateStr].length === 0) delete state.schedules[dateStr];
     await saveState();
@@ -911,31 +1175,469 @@ async function removeScheduleTask(dateStr, taskId) {
 }
 
 // =====================================================================
+// 排期板：长按拖动改期（过期没发的，直接拖到后面的日子）
+// =====================================================================
+let scheduleDrag = null;        // { taskId, fromDate, task, ghost, row, targetDate, offsetX, offsetY }
+let scheduleDragTimer = null;
+let scheduleDragStart = null;   // { x, y }
+let scheduleDragBound = false;
+
+// 长按拖动判定：按住 SCHED_LONG_PRESS_MS 才浮起；期间位移超过容差就当作滚动
+const SCHED_LONG_PRESS_MS = 380;
+const SCHED_DRAG_TOLERANCE_PX = 14;
+let scheduleDragRaf = null;
+let scheduleDragTouchBlocker = null;
+
+// 按住即锁定手势：按下瞬间把该行 touch-action 设 none，阻止浏览器抢走手势
+let schedulePressRow = null;        // 当前被按住的那一行
+let scheduleScrollOrigin = 0;       // 按下时的页面滚动位置
+let scheduleScrollStartY = 0;       // 按下的 Y，用来算手动滚动距离
+let scheduleManualScroll = false;   // 已判定为「想滚动」，改由我们手动滚页面
+let schedulePressGuardTimer = null; // 兜底：pointerup/cancel 丢失时也要解锁
+
+// 松手 / 取消时统一解锁，避免 touch-action: none 残留导致那一行再也划不动
+function releasePressLock() {
+    if (schedulePressGuardTimer) {
+        clearTimeout(schedulePressGuardTimer);
+        schedulePressGuardTimer = null;
+    }
+    if (schedulePressRow) {
+        schedulePressRow.style.touchAction = '';
+        schedulePressRow = null;
+    }
+    scheduleManualScroll = false;
+}
+
+async function moveScheduleTaskToDate(fromDate, taskId, toDate) {
+    if (!fromDate || !toDate || fromDate === toDate) return false;
+    const arr = state.schedules[fromDate];
+    if (!Array.isArray(arr)) return false;
+    const task = arr.find(t => t.id === taskId);
+    if (!task) return false;
+
+    // 目标那天已经有这首 → 拒绝，保证全库唯一
+    const targetArr = Array.isArray(state.schedules[toDate]) ? state.schedules[toDate] : [];
+    if (targetArr.some(t => t.showId === task.showId && t.song === task.song)) {
+        showToast(`《${task.song}》${scheduleShortDate(toDate)} 已经有了，不用挪`, 'warning');
+        return false;
+    }
+
+    removeScheduleTaskFromDate(fromDate, taskId);
+    if (!Array.isArray(state.schedules[toDate])) state.schedules[toDate] = [];
+    state.schedules[toDate].unshift(task);
+    setSongScheduledDate(task.showId, task.song, scheduleShortDate(toDate));
+
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    updateDrawMetrics();
+    showToast(`《${task.song}》${scheduleShortDate(fromDate)} → ${scheduleShortDate(toDate)}`, 'success');
+    return true;
+}
+
+function bindScheduleBoardDrag() {
+    if (scheduleDragBound) return;
+    scheduleDragBound = true;
+
+    document.addEventListener('pointerdown', handleSchedulePointerDown);
+    document.addEventListener('pointermove', handleSchedulePointerMove, { passive: false });
+    document.addEventListener('pointerup', handleSchedulePointerUp);
+    document.addEventListener('pointercancel', cancelScheduleDrag);
+    document.addEventListener('contextmenu', e => {
+        if (e.target.closest('[data-sched-task]')) e.preventDefault();
+    });
+}
+
+function handleSchedulePointerDown(e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const row = e.target.closest('[data-sched-task]');
+    if (!row) return;
+    if (schedSelectMode) return;              // 多选模式下不拖拽，点行只勾选
+    if (e.target.closest('button')) return;   // 片段/整曲/复制/删除 按钮不参与长按
+
+    releasePressLock();   // 清掉上一次可能残留的锁定
+
+    // 按住即锁定：手指落下的这一刻就掐断浏览器对该手势的滚动接管
+    row.style.touchAction = 'none';
+    schedulePressRow = row;
+    scheduleScrollOrigin = window.scrollY || 0;
+    scheduleScrollStartY = e.clientY;
+
+    scheduleDragStart = { x: e.clientX, y: e.clientY };
+    if (scheduleDragTimer) clearTimeout(scheduleDragTimer);
+    scheduleDragTimer = setTimeout(() => beginScheduleDrag(row, e.clientX, e.clientY), SCHED_LONG_PRESS_MS);
+
+    // 兜底解锁：手指划出屏幕等极端情况，1.5s 后强制放行
+    if (schedulePressGuardTimer) clearTimeout(schedulePressGuardTimer);
+    schedulePressGuardTimer = setTimeout(() => {
+        schedulePressGuardTimer = null;
+        if (!scheduleDragTimer && !scheduleDrag) releasePressLock();
+    }, 1500);
+}
+
+function handleSchedulePointerMove(e) {
+    // 1) 还在长按等待期：位移超过容差 → 判定为「想滚动」
+    if (scheduleDragTimer) {
+        const dx = e.clientX - scheduleDragStart.x;
+        const dy = e.clientY - scheduleDragStart.y;
+        if (Math.hypot(dx, dy) > SCHED_DRAG_TOLERANCE_PX) {
+            clearTimeout(scheduleDragTimer);
+            scheduleDragTimer = null;
+            scheduleDragStart = null;
+            // 浏览器已被锁住，滚动得我们自己来（保持 touch-action: none）
+            scheduleManualScroll = true;
+            // 不 return：切模式的这一次位移也要立刻滚出去，否则手指会「吞掉」一截
+        } else {
+            return;
+        }
+    }
+
+    // 2) 已判定为滚动：按手指位移手动滚页面
+    if (scheduleManualScroll) {
+        e.preventDefault();
+        const dy = e.clientY - scheduleScrollStartY;
+        window.scrollTo(0, Math.max(0, scheduleScrollOrigin - dy));
+        return;
+    }
+
+    // 3) 已浮起：跟随手指
+    if (!scheduleDrag) return;
+    e.preventDefault();
+    updateScheduleDragGhost(e.clientX, e.clientY);
+}
+
+function handleSchedulePointerUp(e) {
+    if (scheduleDragTimer) {
+        clearTimeout(scheduleDragTimer);
+        scheduleDragTimer = null;
+        scheduleDragStart = null;
+        releasePressLock();
+        return;
+    }
+    if (!scheduleDrag) {
+        releasePressLock();
+        return;
+    }
+    const d = scheduleDrag;
+    const to = d.targetDate;
+    cleanupScheduleDrag();
+    if (to) moveScheduleTaskToDate(d.fromDate, d.taskId, to);
+}
+
+function beginScheduleDrag(row, x, y) {
+    scheduleDragTimer = null;
+    scheduleDragStart = null;
+
+    const taskId = row.dataset.schedTask;
+    const fromDate = row.dataset.schedDate;
+    if (!taskId || !fromDate) return;
+    const task = (state.schedules[fromDate] || []).find(t => t.id === taskId);
+    if (!task) return;
+
+    const rect = row.getBoundingClientRect();
+    const ghost = row.cloneNode(true);
+    ghost.classList.add('sched-drag-ghost');
+    ghost.removeAttribute('data-sched-task');
+    ghost.removeAttribute('data-sched-date');
+    ghost.style.width = `${rect.width}px`;
+    ghost.style.left = `${rect.left}px`;
+    ghost.style.top = `${rect.top}px`;
+    document.body.appendChild(ghost);
+    row.classList.add('sched-dragging');
+
+    scheduleDrag = {
+        taskId, fromDate, task, ghost, row,
+        targetDate: '',
+        offsetX: x - rect.left,
+        offsetY: y - rect.top,
+        lastX: x, lastY: y
+    };
+
+    if (navigator.vibrate) navigator.vibrate(12);
+
+    // 浮起后重新计时：8 秒还没松手（pointerup 丢失）就强制收尾，避免 touch-action 永久残留
+    if (schedulePressGuardTimer) clearTimeout(schedulePressGuardTimer);
+    schedulePressGuardTimer = setTimeout(() => {
+        schedulePressGuardTimer = null;
+        if (scheduleDrag) cancelScheduleDrag();
+    }, 8000);
+
+    // 拖动期间拦掉页面滚动（iOS 只有 touchmove 的非 passive preventDefault 有效）
+    scheduleDragTouchBlocker = ev => { if (scheduleDrag) ev.preventDefault(); };
+    document.addEventListener('touchmove', scheduleDragTouchBlocker, { passive: false });
+
+    startScheduleAutoScroll();
+}
+
+function updateScheduleDragGhost(x, y) {
+    if (!scheduleDrag) return;
+    scheduleDrag.lastX = x;
+    scheduleDrag.lastY = y;
+
+    const g = scheduleDrag.ghost;
+    g.style.left = `${x - scheduleDrag.offsetX}px`;
+    g.style.top = `${y - scheduleDrag.offsetY}px`;
+
+    const hit = document.elementFromPoint(x, y);
+    const card = hit ? hit.closest('[data-sched-date]') : null;
+    const to = card && card.dataset.schedDate !== scheduleDrag.fromDate ? card.dataset.schedDate : '';
+
+    if (to === scheduleDrag.targetDate) return;
+    scheduleDrag.targetDate = to;
+    document.querySelectorAll('.sched-drop-target').forEach(el => el.classList.remove('sched-drop-target'));
+    if (to) card.classList.add('sched-drop-target');
+}
+
+// 页面滚动发生在 window 上（#schedule-board-list 不限高、没有 overflow），
+// 所以自动滚动必须滚 window，滚容器 scrollTop 是无效的
+function startScheduleAutoScroll() {
+    stopScheduleAutoScroll();
+
+    const step = () => {
+        if (!scheduleDrag) return;
+        const y = scheduleDrag.lastY;
+        const edge = 70;
+        const vh = window.innerHeight;
+        let dy = 0;
+        if (y < edge) dy = -Math.max(4, (edge - y) / 2);
+        else if (y > vh - edge) dy = Math.max(4, (y - (vh - edge)) / 2);
+
+        if (dy !== 0) {
+            const before = window.scrollY;
+            window.scrollBy(0, dy);
+            if (window.scrollY !== before) {
+                updateScheduleDragGhost(scheduleDrag.lastX, scheduleDrag.lastY);
+            }
+        }
+        scheduleDragRaf = requestAnimationFrame(step);
+    };
+    scheduleDragRaf = requestAnimationFrame(step);
+}
+
+function stopScheduleAutoScroll() {
+    if (scheduleDragRaf) cancelAnimationFrame(scheduleDragRaf);
+    scheduleDragRaf = null;
+}
+
+function cleanupScheduleDrag() {
+    if (scheduleDrag) {
+        if (scheduleDrag.ghost && scheduleDrag.ghost.parentNode) scheduleDrag.ghost.remove();
+        if (scheduleDrag.row) scheduleDrag.row.classList.remove('sched-dragging');
+    }
+    scheduleDrag = null;
+    scheduleDragStart = null;
+    if (scheduleDragTimer) {
+        clearTimeout(scheduleDragTimer);
+        scheduleDragTimer = null;
+    }
+    if (scheduleDragTouchBlocker) {
+        document.removeEventListener('touchmove', scheduleDragTouchBlocker);
+        scheduleDragTouchBlocker = null;
+    }
+    stopScheduleAutoScroll();
+    releasePressLock();
+    document.querySelectorAll('.sched-drop-target').forEach(el => el.classList.remove('sched-drop-target'));
+    document.querySelectorAll('.sched-dragging').forEach(el => el.classList.remove('sched-dragging'));
+}
+
+function cancelScheduleDrag() {
+    cleanupScheduleDrag();
+}
+
+
+// =====================================================================
 // 全局实时搜索补录/排期弹窗
 // =====================================================================
+const ALL_SHOWS_SENTINEL = '__all__';
+
+// 主推池：与主页面「当前主推锁定」完全同源
+function getBackfillFocusShowIds() {
+    return (state.focusShowIds || []).filter(id => state.shows.some(s => s.id === id));
+}
+
+function diffDaysBetweenDateStrs(baseDateStr, targetDateStr) {
+    const [by, bm, bd] = String(baseDateStr || '').split('-').map(Number);
+    const [ty, tm, td] = String(targetDateStr || '').split('-').map(Number);
+    if (!by || !bm || !bd || !ty || !tm || !td) return 0;
+    const base = new Date(by, bm - 1, bd);
+    const target = new Date(ty, tm - 1, td);
+    return Math.round((target - base) / 86400000);
+}
+
+// 默认场次 = 主推池按「排期日与今天的天数差」循环取第 N 场
+// 今天→第1场，明天→第2场，后天→第3场，第4天循环回第1场
+function resolveDefaultBackfillShowIdForDate(dateStr) {
+    const latestShowId = state.shows.length > 0 ? state.shows[state.shows.length - 1].id : ALL_SHOWS_SENTINEL;
+    const focusIds = getBackfillFocusShowIds();
+
+    if (state.useAllShowsPool || focusIds.length === 0) return latestShowId;
+
+    const focusShows = state.shows.filter(s => focusIds.includes(s.id));
+    if (focusShows.length === 0) return latestShowId;
+
+    const diff = diffDaysBetweenDateStrs(getTodayStr(), dateStr);
+    const idx = ((diff % focusShows.length) + focusShows.length) % focusShows.length;
+    return focusShows[idx].id;
+}
+
+function updateBackfillShowPickerLabel() {
+    const labelEl = document.getElementById('bf-show-picker-label');
+    if (!labelEl) return;
+
+    if (state.backfillModalShowId === ALL_SHOWS_SENTINEL) {
+        labelEl.textContent = '全部场次（不筛选）';
+        return;
+    }
+    const idx = state.shows.findIndex(s => s.id === state.backfillModalShowId);
+    labelEl.textContent = idx === -1 ? '未选择场次' : `第 ${idx + 1} 场 · ${state.shows[idx].title}`;
+}
+
+// 场次面板：可搜索 · 主推置顶 · 底部固定「全部场次」；展开时为浮层，不挤压下方曲目列表
+let bfPanelOutsideClickBound = false;
+
+// 点面板外（或按 Esc）即收起浮层；只绑一次，避免重复监听
+function bindBackfillPanelOutsideClick() {
+    if (bfPanelOutsideClickBound) return;
+    bfPanelOutsideClickBound = true;
+    document.addEventListener('click', function (e) {
+        const panel = document.getElementById('bf-show-panel');
+        const trigger = document.getElementById('bf-show-picker-trigger');
+        if (!panel || panel.classList.contains('hidden')) return;
+        const t = e.target;
+        if (panel.contains(t) || (trigger && trigger.contains(t))) return;
+        toggleBackfillShowPanel(false);
+    });
+    document.addEventListener('keydown', function (e) {
+        const panel = document.getElementById('bf-show-panel');
+        if (e.key === 'Escape' && panel && !panel.classList.contains('hidden')) {
+            toggleBackfillShowPanel(false);
+        }
+    });
+}
+
+function toggleBackfillShowPanel(forceOpen) {
+    const panel = document.getElementById('bf-show-panel');
+    const arrow = document.getElementById('bf-show-picker-arrow');
+    if (!panel) return;
+
+    const willOpen = typeof forceOpen === 'boolean' ? forceOpen : panel.classList.contains('hidden');
+    if (willOpen) {
+        bindBackfillPanelOutsideClick();
+        panel.classList.remove('hidden');
+        panel.classList.add('flex');
+        const input = document.getElementById('bf-show-search-input');
+        if (input) input.value = '';
+        renderBackfillShowPanelList();
+        if (input) setTimeout(() => input.focus(), 30);
+    } else {
+        panel.classList.add('hidden');
+        panel.classList.remove('flex');
+    }
+    if (arrow) arrow.classList.toggle('rotate-180', willOpen);
+}
+
+function renderBackfillShowPanelList() {
+    const listEl = document.getElementById('bf-show-panel-list');
+    const inputEl = document.getElementById('bf-show-search-input');
+    if (!listEl) return;
+
+    const kw = ((inputEl && inputEl.value) || '').trim().toLowerCase();
+    const focusIds = getBackfillFocusShowIds();
+
+    const rowHtml = sh => {
+        const idx = state.shows.indexOf(sh) + 1;
+        const active = state.backfillModalShowId === sh.id;
+        const isFocus = focusIds.includes(sh.id);
+        return `
+            <button type="button" onclick="selectBackfillShow('${escapeJs(sh.id)}')" class="w-full text-left px-2.5 py-1.5 rounded-xl border flex items-center gap-1.5 transition cursor-pointer ${active ? 'bg-forest border-forest' : 'bg-white border-sage-border hover:bg-forest-mist'}">
+                <span class="text-[11px] font-mono font-bold shrink-0 ${active ? 'text-white/75' : 'text-sage-muted'}">${idx}</span>
+                <span class="flex-1 min-w-0 truncate text-[13px] font-bold ${active ? 'text-white' : 'text-sage-ink'}">${escapeHtml(sh.title)}</span>
+                ${isFocus ? `<span class="px-1.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${active ? 'bg-white/25 text-white' : 'bg-coral-soft text-coral'}">主推</span>` : ''}
+                ${active ? '<i data-lucide="check" class="w-3.5 h-3.5 shrink-0 text-white"></i>' : ''}
+            </button>`;
+    };
+
+    const hit = sh => {
+        if (!kw) return true;
+        const idx = state.shows.indexOf(sh) + 1;
+        return `${idx} ${sh.title}`.toLowerCase().includes(kw);
+    };
+
+    const focusShows = state.shows.filter(s => focusIds.includes(s.id));
+    const otherShows = state.shows.filter(s => !focusIds.includes(s.id)).slice().reverse();
+
+    const parts = [];
+    const focusRows = focusShows.filter(hit).map(rowHtml).join('');
+    if (focusRows) parts.push(`<p class="text-[10.5px] font-bold text-forest/70 px-1">当前主推（${focusShows.length} 场）</p>${focusRows}`);
+
+    const otherRows = otherShows.filter(hit).map(rowHtml).join('');
+    if (otherRows) parts.push(`<p class="text-[10.5px] font-bold text-sage-muted px-1">其他场次（${otherShows.length} 场）</p>${otherRows}`);
+
+    listEl.innerHTML = parts.length > 0
+        ? parts.join('')
+        : `<p class="py-4 text-center text-[12.5px] text-sage-muted">没有匹配的场次，换个关键词</p>`;
+
+    const allBtn = document.getElementById('bf-show-all-btn');
+    if (allBtn) {
+        const allActive = state.backfillModalShowId === ALL_SHOWS_SENTINEL;
+        allBtn.className = allActive
+            ? 'w-full text-left px-2.5 py-1.5 rounded-xl border border-forest bg-forest text-[13px] font-bold text-white transition cursor-pointer flex items-center gap-1.5'
+            : 'w-full text-left px-2.5 py-1.5 rounded-xl border border-sage-border bg-white hover:bg-forest-mist text-[13px] font-bold text-sage-ink transition cursor-pointer flex items-center gap-1.5';
+    }
+
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function selectBackfillShow(showId) {
+    if (showId !== ALL_SHOWS_SENTINEL && !state.shows.some(s => s.id === showId)) return;
+    state.backfillModalShowId = showId;
+    state.backfillManualShowDate = state.backfillModalDate;
+    updateBackfillShowPickerLabel();
+    toggleBackfillShowPanel(false);
+    renderBackfillModalResults();
+}
+
 function openBackfillModalForDate(dateStr) {
-    state.backfillModalDate = dateStr || getTodayStr();
+    const targetDate = dateStr || getTodayStr();
+    const isKnownShow = val => val === ALL_SHOWS_SENTINEL || state.shows.some(s => s.id === val);
+    // 同一天内保留手动选过的场次；换了日期就按主推重新算
+    const keepManual = isKnownShow(state.backfillModalShowId) && state.backfillManualShowDate === targetDate;
+
+    state.backfillModalDate = targetDate;
     document.getElementById('backfill-modal-date-input').value = state.backfillModalDate;
 
     const defaultType = state.backfillModalDate < getTodayStr() ? 'full' : 'pending';
     setCalAddStatusType(defaultType);
 
+    if (!keepManual) {
+        state.backfillModalShowId = resolveDefaultBackfillShowIdForDate(targetDate);
+        state.backfillManualShowDate = '';
+    }
+    updateBackfillShowPickerLabel();
+    toggleBackfillShowPanel(false);
+
     document.getElementById('backfill-modal-search-input').value = '';
+    clearBackfillPicks();
     document.getElementById('backfill-search-modal').classList.remove('hidden');
     renderBackfillModalResults();
     lucide.createIcons();
 }
 
-function closeBackfillModal() {
-    document.getElementById('backfill-search-modal').classList.add('hidden');
-}
-
 function handleBackfillModalDateChange(val) {
-    if (val) {
-        state.backfillModalDate = val;
-        const defaultType = val < getTodayStr() ? 'full' : 'pending';
-        setCalAddStatusType(defaultType);
-    }
+    if (!val) return;
+    state.backfillModalDate = val;
+    const defaultType = val < getTodayStr() ? 'full' : 'pending';
+    setCalAddStatusType(defaultType);
+
+    if (state.backfillManualShowDate === val) return;
+
+    state.backfillModalShowId = resolveDefaultBackfillShowIdForDate(val);
+    state.backfillManualShowDate = '';
+    updateBackfillShowPickerLabel();
+
+    const panel = document.getElementById('bf-show-panel');
+    if (panel && !panel.classList.contains('hidden')) renderBackfillShowPanelList();
+    renderBackfillModalResults();
 }
 
 function setCalAddStatusType(type) {
@@ -943,13 +1645,13 @@ function setCalAddStatusType(type) {
     document.querySelectorAll('.cal-add-type-btn').forEach(btn => {
         const active = btn.dataset.caltype === type;
         if (!active) {
-            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[11px] font-semibold text-sage-muted hover:text-sage-ink transition';
+            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[13px] font-semibold text-sage-muted hover:text-sage-ink transition';
         } else if (type === 'full') {
-            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[11px] font-bold bg-emeraldok text-white transition';
+            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[13px] font-bold bg-emeraldok text-white transition';
         } else if (type === 'clip') {
-            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[11px] font-bold bg-sky-600 text-white transition';
+            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[13px] font-bold bg-sky-600 text-white transition';
         } else {
-            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[11px] font-bold bg-coral text-white transition';
+            btn.className = 'cal-add-type-btn py-1.5 px-2 rounded-lg text-[13px] font-bold bg-coral text-white transition';
         }
     });
 }
@@ -958,12 +1660,18 @@ function renderBackfillModalResults() {
     const kw = (document.getElementById('backfill-modal-search-input').value || '').trim().toLowerCase();
     const container = document.getElementById('backfill-modal-results-list');
 
+    const lockedShowId = state.backfillModalShowId;
+    const isAllShows = !lockedShowId || lockedShowId === ALL_SHOWS_SENTINEL;
+
     const matches = [];
     state.shows.forEach((sh, idx) => {
+        if (!isAllShows && sh.id !== lockedShowId) return;
         const songs = getEffectiveSetlistForShow(sh.id);
         songs.forEach(song => {
             const songDisplay = formatSongWithRequestTag(sh.id, song);
-            const label = `第${idx + 1}场 ${sh.title} ${songDisplay}`.toLowerCase();
+            const label = (isAllShows
+                ? `第${idx + 1}场 ${sh.title} ${songDisplay}`
+                : songDisplay).toLowerCase();
             if (!kw || label.includes(kw)) {
                 matches.push({
                     showId: sh.id,
@@ -977,69 +1685,368 @@ function renderBackfillModalResults() {
         });
     });
 
+    // 单场模式 → 小方块网格；全部场次模式 → 维持整行（跨场次对比需要看清是"哪一场的哪首"）
+    container.className = isAllShows
+        ? 'flex-1 min-h-0 overflow-y-auto flex flex-col gap-1.5 pr-0.5'
+        : 'flex-1 min-h-0 overflow-y-auto grid grid-cols-3 sm:grid-cols-4 gap-1.5 pr-0.5 content-start';
+
     if (matches.length === 0) {
-        container.innerHTML = `<div class="py-5 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">未搜索到匹配组合，请换个关键词</div>`;
+        const emptyTip = isAllShows
+            ? '未搜索到匹配组合，请换个关键词'
+            : '本场没有匹配的曲目，换个歌名或切换场次试试';
+        container.innerHTML = `<div class="col-span-full py-5 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">${emptyTip}</div>`;
         return;
     }
 
-    const sliced = matches.slice(0, 40);
-    container.innerHTML = sliced.map(item => {
-        const statusBadge = item.meta.status === 'full'
-            ? '<span class="text-[10px] text-emeraldok font-bold">已整曲</span>'
-            : item.meta.status === 'clip'
-                ? '<span class="text-[10px] text-sky-600 font-bold">已片段</span>'
-                : '<span class="text-[10px] text-sage-muted">待发</span>';
+    // 单场模式下一场最多四十来首，不设截断；全部场次模式仍保留 40 条上限
+    const limit = isAllShows ? 40 : 200;
+    const sliced = matches.slice(0, limit);
+    container.innerHTML = sliced.map(item => isAllShows
+        ? buildBackfillRowHtml(item)
+        : buildBackfillChipHtml(item)
+    ).join('') + (matches.length > limit
+        ? `<p class="col-span-full text-center text-[11.5px] text-sage-muted py-1">已显示前 ${limit} 条，输入更精确关键词可缩小范围</p>`
+        : '');
 
-        return `
-            <button onclick="quickAddFromBackfillModal('${escapeJs(item.showId)}', '${escapeJs(item.song)}')" class="w-full text-left px-3 py-2 rounded-xl bg-sage-tint/70 hover:bg-forest-mist border border-sage-border flex items-center justify-between gap-2 transition cursor-pointer">
-                <div class="min-w-0">
-                    <p class="text-xs font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(item.songDisplay)}</p>
-                    <p class="text-[10px] text-sage-muted truncate">第 ${item.showIndex} 场</p>
-                </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                    ${statusBadge}
-                    <span class="px-2.5 py-0.5 rounded-full bg-forest text-white text-[10px] font-bold">+ 选入</span>
-                </div>
-            </button>
-        `;
-    }).join('') + (matches.length > 40 ? `<p class="text-center text-[10px] text-sage-muted py-1">已显示前 40 条，输入更精确关键词可缩小范围</p>` : '');
+    updateBackfillPickBar();
 }
 
-async function quickAddFromBackfillModal(showId, song) {
-    const dateStr = state.backfillModalDate;
-    const showObj = state.shows.find(s => s.id === showId);
-    if (!showObj) return;
+const BF_CHIP_BASE_CLS = 'w-full min-w-0 flex items-center gap-1 px-1.5 py-1.5 rounded-lg border transition cursor-pointer text-left';
+const BF_CHIP_NAME_BASE_CLS = 'flex-1 min-w-0 truncate text-[11.5px] font-extrabold';
 
-    if (!state.schedules[dateStr]) state.schedules[dateStr] = [];
-    const type = state.calAddStatusType;
-    const meta = getComboMeta(showId, song);
+// 方块样式三档（渲染与就地更新共用，避免两处跑偏）
+function getBackfillChipStatusParts(status) {
+    if (status === 'full') {
+        return { boxCls: 'bg-emeraldok/10 border-emeraldok/40 hover:bg-emeraldok/15', textCls: 'text-emeraldok', markCls: 'text-emeraldok', mark: '✓' };
+    }
+    if (status === 'clip') {
+        return { boxCls: 'bg-sky-600/10 border-sky-600/40 hover:bg-sky-600/15', textCls: 'text-sky-700', markCls: 'text-sky-600', mark: '◐' };
+    }
+    return { boxCls: 'bg-sage-tint/70 border-sage-border hover:bg-forest-mist', textCls: 'text-sage-ink', markCls: 'text-sage-muted', mark: '＋' };
+}
 
-    const existing = state.schedules[dateStr].find(t => t.showId === showId && t.song === song);
-    if (!existing) {
-        state.schedules[dateStr].unshift({
-            id: genId('sch'),
-            showId,
-            showTitle: showObj.title,
-            song,
-            logType: type === 'pending' ? 'planned' : type,
-            highlightSnapshot: meta.highlight || '',
-            createdAt: Date.now()
-        });
+// 整行模式（全部场次）右侧文字徽章
+function getBackfillRowStatusParts(status) {
+    if (status === 'full') return { cls: 'text-[11.5px] text-emeraldok font-bold', text: '已整曲' };
+    if (status === 'clip') return { cls: 'text-[11.5px] text-sky-600 font-bold', text: '已片段' };
+    return { cls: 'text-[11.5px] text-sage-muted', text: '待发' };
+}
+
+// 把「[点歌3·A区·网选] 《歌名》」拆成 歌名 + 小角标，完整前缀丢进 title
+function getBackfillChipViewModel(showId, song) {
+    let tag = '';
+    if (isShowSpecialSong(showId, song)) {
+        tag = '限';
     } else {
-        existing.logType = type === 'pending' ? 'planned' : type;
+        const info = getShowRequestInfo(showId, song);
+        if (info) tag = `点${info.order}`;
+    }
+    return { name: song, tag, full: formatSongWithRequestTag(showId, song) };
+}
+
+function buildBackfillChipHtml(item) {
+    const vm = getBackfillChipViewModel(item.showId, item.song);
+    const st = getBackfillChipStatusParts(item.meta.status);
+    const tagHtml = vm.tag
+        ? `<span class="shrink-0 text-[9.5px] font-extrabold text-coral bg-coral/10 rounded px-1 leading-[1.5]">${escapeHtml(vm.tag)}</span>`
+        : '';
+    const pickedCls = isBackfillPicked(item.showId, item.song) ? ' bf-picked' : '';
+    const scheduledDot = isSongScheduledOnDate(item.showId, item.song, state.backfillModalDate)
+        ? '<span class="shrink-0 w-1.5 h-1.5 rounded-full bg-coral" title="当天已排"></span>'
+        : '';
+    return `
+        <button type="button" data-bf-show="${escapeHtml(item.showId)}" data-bf-song="${escapeHtml(item.song)}" data-bf-chip onclick="toggleBackfillPick('${escapeJs(item.showId)}', '${escapeJs(item.song)}')" title="${escapeHtml(vm.full)}${isSongScheduledOnDate(item.showId, item.song, state.backfillModalDate) ? '（当天已排）' : ''}" class="${BF_CHIP_BASE_CLS} ${st.boxCls}${pickedCls} active:scale-95">
+            <span data-bf-chip-name class="${BF_CHIP_NAME_BASE_CLS} ${st.textCls}">${escapeHtml(vm.name)}</span>
+            ${tagHtml}
+            ${scheduledDot}
+            <span data-bf-chip-mark class="shrink-0 text-[11px] font-extrabold ${st.markCls}">${st.mark}</span>
+        </button>
+    `;
+}
+
+function buildBackfillRowHtml(item) {
+    const badge = getBackfillRowStatusParts(item.meta.status);
+    const pickedCls = isBackfillPicked(item.showId, item.song) ? ' bf-picked' : '';
+    return `
+        <button data-bf-show="${escapeHtml(item.showId)}" data-bf-song="${escapeHtml(item.song)}" onclick="toggleBackfillPick('${escapeJs(item.showId)}', '${escapeJs(item.song)}')" class="w-full text-left px-3 py-2 rounded-xl bg-sage-tint/70 hover:bg-forest-mist border border-sage-border flex items-center justify-between gap-2 transition cursor-pointer${pickedCls}">
+            <div class="min-w-0">
+                <p class="text-[13px] font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(item.songDisplay)}</p>
+                <p class="text-[11.5px] text-sage-muted truncate">第 ${item.showIndex} 场</p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+                <span data-bf-badge class="${badge.cls}">${badge.text}</span>
+                <span class="px-2.5 py-0.5 rounded-full bg-forest text-white text-[11.5px] font-bold">+ 选入</span>
+            </div>
+        </button>
+    `;
+}
+
+// =====================================================================
+// 先选后确认：勾选只存内存，确认时才写库（同天同曲天然互斥）
+// =====================================================================
+let bfPicks = [];
+
+function isBackfillPicked(showId, song) {
+    return bfPicks.some(p => p.showId === showId && p.song === song);
+}
+
+function isSongScheduledOnDate(showId, song, dateStr) {
+    const arr = state.schedules[dateStr];
+    return Array.isArray(arr) && arr.some(t => t.showId === showId && t.song === song);
+}
+
+function toggleBackfillPick(showId, song) {
+    const idx = bfPicks.findIndex(p => p.showId === showId && p.song === song);
+    if (idx >= 0) {
+        bfPicks.splice(idx, 1);
+    } else {
+        const sh = state.shows.find(s => s.id === showId);
+        bfPicks.push({ showId, song, showTitle: sh ? sh.title : '' });
+    }
+    syncBackfillPickVisual();
+    updateBackfillPickBar();
+}
+
+// 只切描边，不重渲列表：滚动位置与状态底色全部保留
+function syncBackfillPickVisual() {
+    const list = document.getElementById('backfill-modal-results-list');
+    if (!list) return;
+    list.querySelectorAll('[data-bf-show]').forEach(btn => {
+        const on = isBackfillPicked(btn.dataset.bfShow, btn.dataset.bfSong);
+        btn.classList.toggle('bf-picked', on);
+    });
+}
+
+function updateBackfillPickBar() {
+    const bar = document.getElementById('bf-pick-bar');
+    if (!bar) return;
+    const n = bfPicks.length;
+    bar.classList.toggle('hidden', n === 0);
+    if (n === 0) {
+        const namesEl = document.getElementById('bf-pick-names');
+        if (namesEl) namesEl.innerHTML = '';
+        return;
     }
 
+    const countEl = document.getElementById('bf-pick-count');
+    if (countEl) countEl.textContent = `${n} 首`;
+
+    const namesEl = document.getElementById('bf-pick-names');
+    if (namesEl) {
+        namesEl.innerHTML = bfPicks.map((p, i) => `
+            <button type="button" onclick="removeBackfillPick(${i})" title="移出 ${escapeHtml(p.song)}" class="bf-pick-chip">
+                <span class="bf-pick-chip-name">${escapeHtml(p.song)}</span>
+                <span class="bf-pick-chip-x">×</span>
+            </button>
+        `).join('');
+    }
+
+    const dateStr = state.backfillModalDate || '';
+    const short = dateStr ? `${dateStr.slice(5, 7)}/${dateStr.slice(8, 10)}` : '';
+    const confirmBtn = document.getElementById('bf-pick-confirm');
+    if (confirmBtn) confirmBtn.textContent = short ? `确认排入 ${short}` : '确认排入';
+}
+
+function removeBackfillPick(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= bfPicks.length) return;
+    bfPicks.splice(index, 1);
+    syncBackfillPickVisual();
+    updateBackfillPickBar();
+}
+
+function clearBackfillPicks() {
+    bfPicks = [];
+    syncBackfillPickVisual();
+    updateBackfillPickBar();
+}
+
+// 关闭弹窗即丢弃未确认的勾选
+function closeBackfillModal() {
+    document.getElementById('backfill-search-modal').classList.add('hidden');
+    toggleBackfillShowPanel(false);
+    clearBackfillPicks();
+}
+
+// 跨天查重：这首歌是否已经排在别的日期
+function findScheduledElsewhere(showId, song, exceptDate) {
+    for (const d of Object.keys(state.schedules)) {
+        if (d === exceptDate) continue;
+        const arr = state.schedules[d];
+        if (!Array.isArray(arr)) continue;
+        const hit = arr.find(t => t.showId === showId && t.song === song);
+        if (hit) return { date: d, task: hit };
+    }
+    return null;
+}
+
+function removeScheduleTaskFromDate(dateStr, taskId) {
+    const arr = state.schedules[dateStr];
+    if (!Array.isArray(arr)) return;
+    const rest = arr.filter(t => t.id !== taskId);
+    if (rest.length === 0) delete state.schedules[dateStr];
+    else state.schedules[dateStr] = rest;
+}
+
+function scheduleShortDate(dateStr) {
+    return dateStr ? `${dateStr.slice(5, 7)}/${dateStr.slice(8, 10)}` : '';
+}
+
+// 过期且仍未发布 → 逾期（标片段/整曲后立即恢复正常配色）
+function isScheduleTaskOverdue(dateStr, meta) {
+    if (!dateStr) return false;
+    if (dateStr >= getTodayStr()) return false;
+    return meta.status !== 'full' && meta.status !== 'clip';
+}
+
+// 排入类型对歌曲状态的副作用（pending 不动状态）
+function applyComboStatusForScheduleType(showId, song, type, meta) {
     if (type === 'full') {
         updateComboMeta(showId, song, { status: 'full', snoozeUntil: null });
     } else if (type === 'clip' && meta.status !== 'full') {
         updateComboMeta(showId, song, { status: 'clip', snoozeUntil: null });
     }
+}
+
+// 唯一写入入口：弹窗确认 / 歌单批量排期 / 拖动改期都走这里
+// 规则：同一天只有一条；跨天只允许「旧日期已过期」时自动搬过来，未过期则拦住
+// type: 'pending'(未来排期, 不改歌曲状态) | 'clip' | 'full'
+function writeScheduleEntryToDate(showId, song, dateStr, type) {
+    const showObj = state.shows.find(s => s.id === showId);
+    if (!showObj || !dateStr) return { added: 0, skipped: 1, moved: 0, blocked: 0 };
+
+    if (!Array.isArray(state.schedules[dateStr])) state.schedules[dateStr] = [];
+
+    const logType = type === 'pending' ? 'planned' : type;
+    const meta = getComboMeta(showId, song);
+
+    // 1) 同一天已有 → 只更新状态，不新增第二行
+    const sameDay = state.schedules[dateStr].find(t => t.showId === showId && t.song === song);
+    if (sameDay) {
+        sameDay.logType = logType;
+        applyComboStatusForScheduleType(showId, song, type, meta);
+        return { added: 0, skipped: 1, moved: 0, blocked: 0 };
+    }
+
+    const short = scheduleShortDate(dateStr);
+
+    // 2) 跨天已有 → 过期则搬过来（保留 id / 亮点快照），未过期则拦住
+    const other = findScheduledElsewhere(showId, song, dateStr);
+    if (other) {
+        if (other.date >= getTodayStr()) {
+            return { added: 0, skipped: 0, moved: 0, blocked: 1, atDate: other.date };
+        }
+        removeScheduleTaskFromDate(other.date, other.task.id);
+        other.task.logType = logType;
+        state.schedules[dateStr].unshift(other.task);
+        applyComboStatusForScheduleType(showId, song, type, meta);
+        setSongScheduledDate(showId, song, short);
+        return { added: 1, skipped: 0, moved: 1, blocked: 0, fromDate: other.date };
+    }
+
+    // 3) 全新排入
+    state.schedules[dateStr].unshift({
+        id: genId('sch'),
+        showId,
+        showTitle: showObj.title,
+        song,
+        logType,
+        highlightSnapshot: meta.highlight || '',
+        createdAt: Date.now()
+    });
+    applyComboStatusForScheduleType(showId, song, type, meta);
+    setSongScheduledDate(showId, song, short);
+    return { added: 1, skipped: 0, moved: 0, blocked: 0 };
+}
+
+async function confirmBackfillPicks() {
+    if (bfPicks.length === 0) return;
+
+    const dateStr = state.backfillModalDate;
+    const type = state.calAddStatusType;
+    const short = dateStr ? `${dateStr.slice(5, 7)}/${dateStr.slice(8, 10)}` : dateStr;
+
+    let added = 0, skipped = 0, moved = 0;
+    const blockedAt = [];
+    bfPicks.forEach(p => {
+        const r = writeScheduleEntryToDate(p.showId, p.song, dateStr, type);
+        if (r.moved) moved++;
+        else if (r.added) added++;
+        if (r.skipped) skipped++;
+        if (r.blocked) blockedAt.push({ song: p.song, atDate: r.atDate });
+    });
+
+    bfPicks = [];
+    updateBackfillPickBar();
 
     await saveState();
     renderScheduleWorkspaceBoard();
     renderCalendarView();
     updateDrawMetrics();
-    showToast(`已将 ${showObj.title} - 《${song}》写入 ${dateStr}`, 'success');
+    closeBackfillModal();
+
+    const parts = [];
+    if (added > 0) parts.push(`已排入 ${added} 首`);
+    if (moved > 0) parts.push(`${moved} 首从过期日期挪来`);
+    if (skipped > 0) parts.push(`${skipped} 首本来就在这天`);
+    if (blockedAt.length > 0) {
+        const dates = Array.from(new Set(blockedAt.map(b => b.atDate))).map(scheduleShortDate).join('、');
+        parts.push(`${blockedAt.length} 首已排在 ${dates}（未过期）`);
+    }
+
+    if (parts.length === 0) return;
+    const tone = added + moved > 0 ? 'success' : (blockedAt.length > 0 ? 'warning' : 'info');
+    showToast(`${parts.join('，')}${added + moved > 0 ? `（${short}）` : ''}`, tone);
+}
+
+// 历史脏数据清理：同一天内同场次同曲只留一条（保留最新状态），幂等
+function dedupeAllSchedules() {
+    let removed = 0;
+    Object.keys(state.schedules).forEach(d => {
+        const arr = state.schedules[d];
+        if (!Array.isArray(arr) || arr.length < 2) return;
+
+        const seen = new Map();
+        const kept = [];
+        arr.forEach(t => {
+            const key = `${t.showId || ''}\u0001${t.song || ''}`;
+            const first = seen.get(key);
+            if (!first) {
+                seen.set(key, t);
+                kept.push(t);
+                return;
+            }
+            // 后来的（更新）覆盖状态，条目位置仍保留在最早那条上
+            if (t.logType) first.logType = t.logType;
+            if (!first.highlightSnapshot && t.highlightSnapshot) first.highlightSnapshot = t.highlightSnapshot;
+            removed++;
+        });
+
+        state.schedules[d] = kept;
+        if (kept.length === 0) delete state.schedules[d];
+    });
+
+    // 第二阶段：跨天唯一 —— 同一场次同一首只保留在最早的那一天，后面几天整条删掉
+    const seenCrossDay = new Set();
+    Object.keys(state.schedules).sort().forEach(d => {
+        const arr = state.schedules[d];
+        if (!Array.isArray(arr)) return;
+
+        const kept = [];
+        arr.forEach(t => {
+            const key = `${t.showId || ''}\u0001${t.song || ''}`;
+            if (seenCrossDay.has(key)) {
+                removed++;
+                return;
+            }
+            seenCrossDay.add(key);
+            kept.push(t);
+        });
+
+        if (kept.length === 0) delete state.schedules[d];
+        else if (kept.length !== arr.length) state.schedules[d] = kept;
+    });
+
+    return removed;
 }
 
 // =====================================================================
@@ -1059,15 +2066,16 @@ function renderNotesView() {
     showSel.value = state.selectedNotesShowId;
 
     document.getElementById('notes-freeform-textarea').value = state.showNotes[state.selectedNotesShowId] || '';
+    const casualEl = document.getElementById('notes-casual-jotting-textarea');
+    if (casualEl) casualEl.value = state.showCasualNotes[state.selectedNotesShowId] || '';
 
-    renderNotesSongPicker();
+    collapseSingleSongEditor();
     renderNotesSavedHighlightsList();
 }
 
 function handleNotesShowChange() {
     state.selectedNotesShowId = document.getElementById('notes-show-select').value;
     state.selectedNotesSong = '';
-    document.getElementById('notes-song-filter-input').value = '';
     renderNotesView();
 }
 
@@ -1080,34 +2088,14 @@ function stepNotesShow(delta) {
     renderNotesView();
 }
 
-function renderNotesSongPicker() {
-    const showId = state.selectedNotesShowId;
-    const songs = getEffectiveSetlistForShow(showId);
-    const keyword = (document.getElementById('notes-song-filter-input').value || '').trim().toLowerCase();
-    const filtered = songs.filter(s => !keyword || s.toLowerCase().includes(keyword));
-
-    const songSel = document.getElementById('notes-song-select');
-    if (filtered.length === 0) {
-        songSel.innerHTML = '<option value="">无匹配歌曲</option>';
-        return;
-    }
-
-    songSel.innerHTML = filtered.map(s => {
-        const m = getComboMeta(showId, s);
-        const flag = (m.isPriority || m.highlight) ? ' 🔥' : '';
-        return `<option value="${escapeHtml(s)}">${escapeHtml(formatSongWithRequestTag(showId, s))}${flag}</option>`;
-    }).join('');
-
-    if (!filtered.includes(state.selectedNotesSong)) {
-        state.selectedNotesSong = filtered[0];
-    }
-    songSel.value = state.selectedNotesSong;
-    loadSelectedNotesSongEditor();
+function expandSingleSongEditor() {
+    const card = document.getElementById('notes-single-song-editor-card');
+    if (card) card.classList.remove('hidden');
 }
 
-function handleNotesSongSelectChange() {
-    state.selectedNotesSong = document.getElementById('notes-song-select').value;
-    loadSelectedNotesSongEditor();
+function collapseSingleSongEditor() {
+    const card = document.getElementById('notes-single-song-editor-card');
+    if (card) card.classList.add('hidden');
 }
 
 function loadSelectedNotesSongEditor() {
@@ -1119,6 +2107,7 @@ function loadSelectedNotesSongEditor() {
     document.getElementById('notes-editing-song-title').textContent = formatSongWithRequestTag(showId, song);
     document.getElementById('notes-highlight-input').value = meta.highlight || '';
     document.getElementById('notes-priority-checkbox').checked = Boolean(meta.isPriority);
+    renderSingleSongAliasChips();
 }
 
 async function saveCurrentSongHighlight() {
@@ -1131,51 +2120,270 @@ async function saveCurrentSongHighlight() {
 
     updateComboMeta(showId, song, { highlight, isPriority });
     await saveState();
-    renderNotesSongPicker();
+
+    collapseSingleSongEditor();
     renderNotesSavedHighlightsList();
     updateDrawMetrics();
-    showToast(`已保存《${song}》的散场亮点笔记！`, 'success');
+    showToast(`已保存《${song}》动态`, 'success');
 }
+
+// =====================================================================
+// 当日记录 → 已记录动态：长按进多选，批量清除「亮点 + 优先标记」
+// 只清这两项，不动发布状态（片段 / 整曲 / 不足），也不把歌移出歌单
+// =====================================================================
+let notesSelectState = { active: false, showId: '', songs: [] };
+const NOTES_LONG_PRESS_MS = 450;
+const NOTES_PRESS_TOLERANCE_PX = 12;
+let notesPressTimer = null;
+let notesPressStart = null;
+let notesLongPressFired = false;
+let notesLongPressBound = false;
 
 function renderNotesSavedHighlightsList() {
     const showId = state.selectedNotesShowId;
     const songs = getEffectiveSetlistForShow(showId);
     const container = document.getElementById('notes-saved-highlights-list');
+    if (!container) return;
+
+    // 切了场次：多选态就地作废，避免跨场次误删
+    if (notesSelectState.active && notesSelectState.showId !== showId) {
+        notesSelectState = { active: false, showId: '', songs: [] };
+        const bar = document.getElementById('notes-select-bar');
+        if (bar) bar.classList.add('hidden');
+    }
 
     const highlightedSongs = songs.filter(s => {
         const m = getComboMeta(showId, s);
         return m.isPriority || Boolean(m.highlight.trim());
     });
 
+    const clearAllBtn = document.getElementById('notes-clear-all-btn');
+    if (clearAllBtn) clearAllBtn.classList.toggle('hidden', highlightedSongs.length === 0);
+
     if (highlightedSongs.length === 0) {
-        container.innerHTML = `<div class="py-3 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">本场暂未标记任何歌曲亮点</div>`;
+        container.innerHTML = `<div class="py-4 text-center text-[12px] text-sage-muted bg-white">本场暂无单曲动态，点右上角「搜索歌曲」即可添加</div>`;
         return;
     }
 
+    const selectable = notesSelectState.active;
+
     container.innerHTML = highlightedSongs.map(s => {
         const m = getComboMeta(showId, s);
+        const noteText = (m.highlight || '').trim();
+        const picked = selectable && notesSelectState.songs.includes(s);
         return `
-            <div onclick="quickPickNotesSong('${escapeJs(s)}')" class="px-3 py-2 rounded-xl bg-amberwarm-soft/75 border border-amberwarm/35 flex items-center justify-between gap-2 cursor-pointer hover:bg-amberwarm-soft transition">
-                <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-1.5">
-                        <span class="text-xs font-extrabold text-sage-ink">${escapeHtml(formatSongWithRequestTag(showId, s))}</span>
-                        ${m.isPriority ? '<span class="px-1.5 py-0.2 rounded-full bg-coral text-white text-[9px] font-bold">🔥优先发</span>' : ''}
-                    </div>
-                    <p class="text-[11px] text-amberwarm-dark truncate mt-0.5">${escapeHtml(m.highlight || '（已标优先，无文字备注）')}</p>
+            <div data-notes-row="${escapeHtml(s)}" onclick="onNotesRowClick('${escapeJs(s)}')" class="px-3 py-2 bg-white hover:bg-forest-mist/45 flex ${selectable ? 'items-center' : 'items-baseline'} justify-between gap-2.5 cursor-pointer transition${picked ? ' notes-row-picked' : ''}">
+                <div class="min-w-0 flex-1 flex ${selectable ? 'items-center' : 'items-baseline'} gap-2 flex-wrap">
+                    ${selectable ? `<span data-notes-check class="setlist-pick-circle${picked ? ' on' : ''}">${SETLIST_CHECK_SVG}</span>` : ''}
+                    <span class="text-[12.5px] font-extrabold text-forest shrink-0">
+                        ${escapeHtml(s)}${m.isPriority ? ' 🔥' : ''}
+                    </span>
+                    <span class="text-[12px] font-normal text-sage-ink break-words">
+                        ${escapeHtml(noteText || '已标优先发')}
+                    </span>
                 </div>
-                <i data-lucide="pencil" class="w-3.5 h-3.5 text-amberwarm-dark shrink-0"></i>
+                ${selectable ? '' : '<span class="text-[11px] text-sage-muted shrink-0">编辑</span>'}
             </div>
         `;
     }).join('');
 
-    lucide.createIcons();
+    bindNotesListLongPress(container);
+}
+
+// 长按委托：容器只绑一次，innerHTML 重绘后监听依然有效
+function bindNotesListLongPress(container) {
+    const el = container || document.getElementById('notes-saved-highlights-list');
+    if (!el || notesLongPressBound) return;
+    notesLongPressBound = true;
+
+    const resetTimer = () => {
+        if (notesPressTimer) {
+            clearTimeout(notesPressTimer);
+            notesPressTimer = null;
+        }
+        notesPressStart = null;
+    };
+
+    el.addEventListener('pointerdown', e => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const row = e.target.closest && e.target.closest('[data-notes-row]');
+        if (!row) return;
+        notesLongPressFired = false;   // 每次按下先清，防止上一次的标记吞掉这次点击
+        notesPressStart = { x: e.clientX, y: e.clientY };
+        if (notesPressTimer) clearTimeout(notesPressTimer);
+        notesPressTimer = setTimeout(() => {
+            notesPressTimer = null;
+            notesLongPressFired = true;
+            if (navigator.vibrate) navigator.vibrate(10);
+            enterNotesSelectMode(row.dataset.notesRow);
+        }, NOTES_LONG_PRESS_MS);
+    });
+
+    el.addEventListener('pointermove', e => {
+        if (!notesPressTimer || !notesPressStart) return;
+        const dx = e.clientX - notesPressStart.x;
+        const dy = e.clientY - notesPressStart.y;
+        if (Math.hypot(dx, dy) > NOTES_PRESS_TOLERANCE_PX) resetTimer();
+    });
+
+    el.addEventListener('pointerup', resetTimer);
+    el.addEventListener('pointercancel', () => { resetTimer(); notesLongPressFired = false; });
+}
+
+function enterNotesSelectMode(song) {
+    const showId = state.selectedNotesShowId;
+    if (!showId) return;
+    if (notesSelectState.active) {
+        toggleNotesSelectRow(song);
+        return;
+    }
+    notesSelectState = { active: true, showId, songs: song ? [song] : [] };
+    renderNotesSavedHighlightsList();
+    updateNotesSelectBar();
+}
+
+function exitNotesSelectMode(silent = false) {
+    notesSelectState = { active: false, showId: '', songs: [] };
+    const bar = document.getElementById('notes-select-bar');
+    if (bar) bar.classList.add('hidden');
+    if (!silent) renderNotesSavedHighlightsList();
+}
+
+function toggleNotesSelectRow(song) {
+    if (!notesSelectState.active) return;
+    const i = notesSelectState.songs.indexOf(song);
+    if (i === -1) notesSelectState.songs.push(song);
+    else notesSelectState.songs.splice(i, 1);
+    syncNotesSelectRows();
+    updateNotesSelectBar();
+}
+
+// 只切 class，不重渲列表，滚动位置不丢
+function syncNotesSelectRows() {
+    const container = document.getElementById('notes-saved-highlights-list');
+    if (!container) return;
+    const rows = container.querySelectorAll('[data-notes-row]');
+    for (const row of rows) {
+        const on = notesSelectState.songs.includes(row.dataset.notesRow);
+        row.classList.toggle('notes-row-picked', on);
+        const circle = row.querySelector('[data-notes-check]');
+        if (circle) circle.classList.toggle('on', on);
+    }
+}
+
+// 行点击：多选态 = 勾选；普通态 = 打开编辑；长按后紧跟的那次点击直接忽略
+function onNotesRowClick(song) {
+    if (notesLongPressFired) {
+        notesLongPressFired = false;
+        return;
+    }
+    if (notesSelectState.active) {
+        toggleNotesSelectRow(song);
+        return;
+    }
+    quickPickNotesSong(song);
+}
+
+function toggleNotesSelectAll() {
+    const container = document.getElementById('notes-saved-highlights-list');
+    if (!container) return;
+    const rows = container.querySelectorAll('[data-notes-row]');
+    const all = [];
+    for (const row of rows) all.push(row.dataset.notesRow);
+    notesSelectState.songs = notesSelectState.songs.length === all.length ? [] : all;
+    syncNotesSelectRows();
+    updateNotesSelectBar();
+}
+
+function updateNotesSelectBar() {
+    const bar = document.getElementById('notes-select-bar');
+    if (!bar) return;
+    const n = notesSelectState.songs.length;
+    bar.classList.toggle('hidden', !notesSelectState.active);
+
+    const cnt = document.getElementById('notes-select-count');
+    if (cnt) cnt.textContent = `已选 ${n} 条`;
+    const del = document.getElementById('notes-select-del-btn');
+    if (del) del.disabled = n === 0;
+}
+
+async function bulkClearNotesHighlights() {
+    const showId = state.selectedNotesShowId;
+    const songs = [...notesSelectState.songs];
+    if (!showId || songs.length === 0) {
+        showToast('先勾选要清除的动态', 'info');
+        return;
+    }
+
+    const ok = await confirmDialog({
+        title: `清除 ${songs.length} 条动态？`,
+        desc: `${summarizeSongNames(songs)}。只清掉亮点文字与优先标记，歌还在歌单里，发布状态（片段/整曲/不足）不受影响。`,
+        confirmText: '清除',
+        danger: true
+    });
+    if (!ok) return;
+
+    songs.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
+    await saveState();
+
+    exitNotesSelectMode(true);
+    renderNotesSavedHighlightsList();
+    renderSetlistView();
+    updateDrawMetrics();
+    showToast(`已清除 ${songs.length} 条动态`, 'info');
+}
+
+// 清空本场全部动态：含已不在当前歌单里的历史元数据，只 patch 两个字段
+async function clearAllNotesHighlights() {
+    const showId = state.selectedNotesShowId;
+    if (!showId) return;
+
+    const targets = new Set();
+    getEffectiveSetlistForShow(showId).forEach(s => targets.add(s));
+    const prefix = `${showId}::`;
+    Object.keys(state.comboMeta).forEach(k => {
+        if (!k.startsWith(prefix)) return;
+        const m = state.comboMeta[k];
+        if (!m) return;
+        if (m.isPriority || (m.highlight || '').trim()) targets.add(k.slice(prefix.length));
+    });
+
+    const list = [...targets].filter(s => {
+        const m = getComboMeta(showId, s);
+        return m.isPriority || Boolean((m.highlight || '').trim());
+    });
+
+    if (list.length === 0) {
+        showToast('本场没有可清空的动态', 'info');
+        return;
+    }
+
+    const ok = await confirmDialog({
+        title: `清空本场 ${list.length} 条动态？`,
+        desc: `${summarizeSongNames(list)}。清掉全部亮点文字与优先标记，歌单本身与发布状态都不受影响。`,
+        confirmText: '全部清空',
+        danger: true
+    });
+    if (!ok) return;
+
+    list.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
+    await saveState();
+
+    exitNotesSelectMode(true);
+    renderNotesSavedHighlightsList();
+    renderSetlistView();
+    updateDrawMetrics();
+    showToast(`已清空 ${list.length} 条动态`, 'success');
 }
 
 function quickPickNotesSong(songName) {
     state.selectedNotesSong = songName;
-    document.getElementById('notes-song-filter-input').value = '';
-    renderNotesSongPicker();
+    loadSelectedNotesSongEditor();
+    expandSingleSongEditor();
 }
+
+let casualJottingSaveTimer = null;
+let setlistCasualDebounceTimer = null;
 
 function autoSaveShowFreeformNoteDebounced() {
     clearTimeout(freeformSaveTimer);
@@ -1190,17 +2398,60 @@ function autoSaveShowFreeformNoteDebounced() {
             const setlistDiary = document.getElementById('setlist-diary-textarea');
             if (setlistDiary) setlistDiary.value = text;
         }
-    }, 500);
+    }, 450);
+}
+
+function autoSaveShowCasualJottingDebounced() {
+    clearTimeout(casualJottingSaveTimer);
+    casualJottingSaveTimer = setTimeout(() => {
+        const showId = state.selectedNotesShowId;
+        if (!showId) return;
+        const text = (document.getElementById('notes-casual-jotting-textarea')?.value || '').trim();
+        if (text) state.showCasualNotes[showId] = text;
+        else delete state.showCasualNotes[showId];
+        saveState();
+        if (state.selectedSetlistShowId === showId) {
+            const setlistCasual = document.getElementById('setlist-casual-textarea');
+            if (setlistCasual) setlistCasual.value = text;
+        }
+    }, 450);
+}
+
+function autoSaveSetlistCasualDebounced() {
+    clearTimeout(setlistCasualDebounceTimer);
+    setlistCasualDebounceTimer = setTimeout(async () => {
+        const showId = state.selectedSetlistShowId;
+        if (!showId) return;
+        const text = (document.getElementById('setlist-casual-textarea')?.value || '').trim();
+        if (text) state.showCasualNotes[showId] = text;
+        else delete state.showCasualNotes[showId];
+        await saveState();
+        if (state.selectedNotesShowId === showId) {
+            const notesCasual = document.getElementById('notes-casual-jotting-textarea');
+            if (notesCasual) notesCasual.value = text;
+        }
+    }, 450);
 }
 
 async function saveShowFreeformNote() {
     const showId = state.selectedNotesShowId;
     if (!showId) return;
-    const text = document.getElementById('notes-freeform-textarea').value.trim();
-    if (text) state.showNotes[showId] = text;
+    const summaryText = (document.getElementById('notes-freeform-textarea')?.value || '').trim();
+    const casualText = (document.getElementById('notes-casual-jotting-textarea')?.value || '').trim();
+    if (summaryText) state.showNotes[showId] = summaryText;
     else delete state.showNotes[showId];
+    if (casualText) state.showCasualNotes[showId] = casualText;
+    else delete state.showCasualNotes[showId];
+
+    if (state.selectedSetlistShowId === showId) {
+        const dTa = document.getElementById('setlist-diary-textarea');
+        const cTa = document.getElementById('setlist-casual-textarea');
+        if (dTa) dTa.value = summaryText;
+        if (cTa) cTa.value = casualText;
+    }
+
     await saveState();
-    showToast('本场自由速记已保存，将同步展示在场次歌单页！', 'success');
+    showToast('亮点总结与随笔已分别保存并同步！', 'success');
 }
 
 // =====================================================================
@@ -1245,12 +2496,12 @@ function setSmartEntryCategory(cat) {
     const hintEl = document.getElementById('smart-entry-hint-text');
 
     if (cat === 'special') {
-        spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-xs font-extrabold bg-forest text-white shadow-2xs transition';
-        reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-xs font-bold text-sage-muted hover:text-sage-ink transition';
+        spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs transition';
+        reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
         hintEl.innerHTML = '录入<strong>单场限定曲目</strong>（将置于列表最顶端第一组），括号内容自动提取为亮点备注，空格或逗号分隔多个。';
     } else {
-        reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-xs font-extrabold bg-coral text-white shadow-2xs transition';
-        spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-xs font-bold text-sage-muted hover:text-sage-ink transition';
+        reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-coral text-white shadow-2xs transition';
+        spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
         hintEl.innerHTML = '支持空格或逗号分隔多个，例：<code class="bg-sage-tint px-1 rounded text-sage-ink">a女鞋(+意外) b绅士 意外（清唱副歌）</code>（第3首起默认网选，括号内容自动提入备注）';
     }
 }
@@ -1276,7 +2527,7 @@ function renderRecentTopRequestsBar() {
     });
 
     bar.innerHTML = sorted.slice(0, 18).map(name => `
-        <button type="button" onclick="appendTokenToSmartEntryInput('${escapeJs(name)}')" class="shrink-0 px-2.5 py-1 rounded-full bg-sage-tint hover:bg-coral hover:text-white text-sage-ink border border-sage-border text-[11px] font-bold transition cursor-pointer">
+        <button type="button" onclick="appendTokenToSmartEntryInput('${escapeJs(name)}')" class="shrink-0 px-2.5 py-1 rounded-full bg-sage-tint hover:bg-coral hover:text-white text-sage-ink border border-sage-border text-[13px] font-bold transition cursor-pointer">
             + ${escapeHtml(name)}
         </button>
     `).join('');
@@ -1390,93 +2641,586 @@ async function toggleSetlistRequestOnline(songName) {
     renderSetlistView();
 }
 
-async function editSetlistInlineNote(songName) {
+// =====================================================================
+// 点歌「方位 / 网选·现场」设置面板：行内不再常驻「位」「现」两个占位按钮，
+// 改成点「点N」角标弹出，需要时才改（没填就留空）
+// =====================================================================
+let requestMetaMenuEl = null;
+let requestMetaMenuCtx = null;
+let requestMetaMenuBound = false;
+
+function ensureRequestMetaMenuEl() {
+    if (requestMetaMenuEl) return requestMetaMenuEl;
+    const el = document.createElement('div');
+    el.id = 'request-meta-menu';
+    el.className = 'request-meta-menu hidden';
+    document.body.appendChild(el);
+    requestMetaMenuEl = el;
+
+    if (!requestMetaMenuBound) {
+        requestMetaMenuBound = true;
+        document.addEventListener('pointerdown', e => {
+            if (!requestMetaMenuCtx) return;
+            if (e.target.closest && e.target.closest('#request-meta-menu')) return;
+            if (e.target.closest && e.target.closest('[data-req-meta-btn]')) return;
+            closeRequestMetaMenu();
+        }, true);
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') closeRequestMetaMenu();
+        });
+        window.addEventListener('scroll', () => closeRequestMetaMenu(), true);
+    }
+    return el;
+}
+
+function openRequestMetaMenu(song, btn) {
     const showId = state.selectedSetlistShowId;
+    const info = getShowRequestInfo(showId, song);
+    if (!showId || !info || !btn) return;
+
+    if (requestMetaMenuCtx && requestMetaMenuCtx.btn === btn) {
+        closeRequestMetaMenu();
+        return;
+    }
+
+    const el = ensureRequestMetaMenuEl();
+    const zoneKeys = ['', 'A', 'B', 'C', 'D'];
+    const zoneHtml = zoneKeys.map(z => `
+        <button type="button" data-rmm-zone="${z}" title="${z ? `${z} 区方位` : '不填方位'}" class="request-meta-opt ${((info.zone || '') === z) ? 'on' : ''}">${z || '空'}</button>
+    `).join('');
+    el.innerHTML = `
+        <div class="request-meta-row">
+            <span class="request-meta-label">方位</span>
+            ${zoneHtml}
+        </div>
+        <div class="request-meta-row">
+            <span class="request-meta-label">方式</span>
+            <button type="button" data-rmm-online="1" title="网选" class="request-meta-opt wide ${info.isOnline ? 'on' : ''}">网选</button>
+            <button type="button" data-rmm-online="0" title="现场点歌" class="request-meta-opt wide ${info.isOnline ? '' : 'on'}">现场</button>
+        </div>
+    `;
+    el.classList.remove('hidden');
+    positionSetlistStatusMenu(el, btn);
+
+    requestMetaMenuCtx = { song, btn };
+    el.querySelectorAll('[data-rmm-zone]').forEach(b => {
+        b.onclick = async ev => {
+            ev.stopPropagation();
+            const z = b.dataset.rmmZone || '';
+            closeRequestMetaMenu();
+            await setSetlistRequestZone(song, z);
+        };
+    });
+    el.querySelectorAll('[data-rmm-online]').forEach(b => {
+        b.onclick = async ev => {
+            ev.stopPropagation();
+            const on = b.dataset.rmmOnline === '1';
+            closeRequestMetaMenu();
+            await setSetlistRequestOnline(song, on);
+        };
+    });
+}
+
+function closeRequestMetaMenu() {
+    requestMetaMenuCtx = null;
+    if (requestMetaMenuEl) requestMetaMenuEl.classList.add('hidden');
+}
+
+async function setSetlistRequestZone(songName, zone) {
+    const showId = state.selectedSetlistShowId;
+    const info = getShowRequestInfo(showId, songName);
+    if (!info) return;
+    info.zone = zone || '';
+    await saveState();
+    renderSetlistView();
+}
+
+async function setSetlistRequestOnline(songName, isOnline) {
+    const showId = state.selectedSetlistShowId;
+    const info = getShowRequestInfo(showId, songName);
+    if (!info) return;
+    info.isOnline = Boolean(isOnline);
+    await saveState();
+    renderSetlistView();
+}
+
+// 备注编辑：居中卡片（替代原生 prompt，手机上不会顶到页面最上方）
+let setlistNoteCtx = null;   // { song }
+
+function editSetlistInlineNote(songName) {
+    openSetlistNoteModal(songName);
+}
+
+function openSetlistNoteModal(songName) {
+    const showId = state.selectedSetlistShowId;
+    if (!showId) return;
     const meta = getComboMeta(showId, songName);
-    const val = prompt(`编辑《${songName}》的现场亮点 / 连点加唱备注（留空清除）：`, meta.highlight || '');
-    if (val === null) return;
-    const trimmed = val.trim();
-    updateComboMeta(showId, songName, {
+
+    setlistNoteCtx = { song: songName };
+
+    const titleEl = document.getElementById('setlist-note-title');
+    if (titleEl) titleEl.textContent = `《${songName}》备注`;
+
+    const ta = document.getElementById('setlist-note-input');
+    if (ta) ta.value = meta.highlight || '';
+    autoGrowSetlistNoteInput();
+
+    const modal = document.getElementById('setlist-note-modal');
+    if (modal) modal.classList.remove('hidden');
+
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+    setTimeout(() => { if (ta && !modal.classList.contains('hidden')) ta.focus(); }, 50);
+}
+
+function closeSetlistNoteModal() {
+    const modal = document.getElementById('setlist-note-modal');
+    if (modal) modal.classList.add('hidden');
+    setlistNoteCtx = null;
+}
+
+// 输入时自动撑高，上限 220px（超出内部滚动）
+function autoGrowSetlistNoteInput() {
+    const ta = document.getElementById('setlist-note-input');
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const h = Math.min(ta.scrollHeight || 0, 220);
+    ta.style.height = `${h}px`;
+}
+
+function clearSetlistNoteInput() {
+    const ta = document.getElementById('setlist-note-input');
+    if (!ta) return;
+    ta.value = '';
+    autoGrowSetlistNoteInput();
+    ta.focus();
+}
+
+async function saveSetlistNote() {
+    const ctx = setlistNoteCtx;
+    const showId = state.selectedSetlistShowId;
+    if (!ctx || !showId) { closeSetlistNoteModal(); return; }
+
+    const meta = getComboMeta(showId, ctx.song);
+    const ta = document.getElementById('setlist-note-input');
+    const trimmed = ((ta && ta.value) || '').trim();
+
+    updateComboMeta(showId, ctx.song, {
         highlight: trimmed,
         isPriority: Boolean(trimmed) || meta.isPriority
     });
+
+    const songName = ctx.song;
+    await saveState();
+    closeSetlistNoteModal();
+    renderSetlistView();
+    updateDrawMetrics();
+    showToast(trimmed ? `已保存《${songName}》的备注` : `已清除《${songName}》的备注`, 'success');
+}
+
+// 状态四档：未发布 / 已发片段 / 已发整曲 / 素材不足
+const SETLIST_STATUS_OPTIONS = [
+    { key: 'pending', label: '未', title: '未发布', cls: 'active-pending' },
+    { key: 'clip', label: '片', title: '已发片段', cls: 'active-clip' },
+    { key: 'full', label: '整', title: '已发整曲', cls: 'active-full' },
+    { key: 'insufficient', label: '缺', title: '素材不足', cls: 'active-insufficient' }
+];
+
+// 已完成态在行内直接显示成勾，比「整」字更像待办清单的划掉
+const SETLIST_STATUS_DONE_SVG = '<svg viewBox="0 0 14 14" class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 7.4L5.7 10.4L11.4 4"/></svg>';
+
+// 排期任务卡的发布状态四档：色值和歌单状态键完全一致
+// （未深绿 / 片蓝 / 整绿 / 缺玫红），点击循环推进，不弹浮层
+const SCHED_STATUS_OPTS = [
+    { key: 'pending', label: '未', title: '待发布', cls: 'is-pending' },
+    { key: 'insufficient', label: '缺', title: '素材不足', cls: 'is-insufficient' },
+    { key: 'clip', label: '片', title: '已发片段', cls: 'is-clip' },
+    { key: 'full', label: '整', title: '已发整曲', cls: 'is-full' }
+];
+
+// 打钩那一下要给这一行放动画：渲染前记下歌名，渲染后立刻清掉
+let setlistDoneAnimSong = null;
+
+// 状态浮层：惰性创建，全局只一个；点外部 / Esc / 滚动即收起
+let setlistStatusMenuEl = null;
+let setlistStatusMenuCtx = null;   // { song, btn }
+let setlistStatusMenuBound = false;
+
+function ensureSetlistStatusMenuEl() {
+    if (setlistStatusMenuEl) return setlistStatusMenuEl;
+    const el = document.createElement('div');
+    el.id = 'setlist-status-menu';
+    el.className = 'setlist-status-menu hidden';
+    document.body.appendChild(el);
+    setlistStatusMenuEl = el;
+
+    if (!setlistStatusMenuBound) {
+        setlistStatusMenuBound = true;
+        document.addEventListener('pointerdown', e => {
+            if (!setlistStatusMenuCtx) return;
+            if (e.target.closest && e.target.closest('#setlist-status-menu')) return;
+            if (e.target.closest && e.target.closest('[data-setlist-status-btn]')) return;
+            if (e.target.closest && e.target.closest('[data-bulk-status-btn]')) return;
+            closeSetlistStatusMenu();
+        }, true);
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') closeSetlistStatusMenu();
+        });
+        window.addEventListener('scroll', () => closeSetlistStatusMenu(), true);
+    }
+    return el;
+}
+
+// 浮层定位：贴在锚点按钮下方，右边越界左移，下方不够翻到上方
+function positionSetlistStatusMenu(el, anchorEl) {
+    const r = anchorEl.getBoundingClientRect();
+    const w = el.offsetWidth || 180;
+    const h = el.offsetHeight || 46;
+    let left = r.right - w;
+    if (left < 8) left = 8;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, window.innerWidth - w - 8);
+    let top = r.bottom + 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+}
+
+function openSetlistStatusMenu(song, btn) {
+    const showId = state.selectedSetlistShowId;
+    if (!btn || !showId) return;
+
+    // 再点同一个按钮 = 收起
+    if (setlistStatusMenuCtx && setlistStatusMenuCtx.btn === btn) {
+        closeSetlistStatusMenu();
+        return;
+    }
+
+    const el = ensureSetlistStatusMenuEl();
+    const meta = getComboMeta(showId, song);
+    el.innerHTML = buildSetlistStatusMenuHtml({ statusKey: meta.status });
+    el.classList.remove('hidden');
+    positionSetlistStatusMenu(el, btn);
+
+    setlistStatusMenuCtx = { song, btn };
+    el.querySelectorAll('[data-setlist-status-opt]').forEach(item => {
+        item.onclick = async ev => {
+            ev.stopPropagation();
+            const key = item.dataset.setlistStatusOpt;
+            closeSetlistStatusMenu();
+            if (key !== meta.status) await changeSetlistSongStatus(song, key);
+        };
+    });
+}
+
+// 浮层内容：只放四档发布状态；优先发改由行内星标负责，不再进浮层
+function buildSetlistStatusMenuHtml({ statusKey }) {
+    return SETLIST_STATUS_OPTIONS.map(o => `
+        <button type="button" data-setlist-status-opt="${o.key}" title="${o.title}" class="setlist-status-menu-item ${statusKey === o.key ? o.cls : ''}">${o.label}</button>
+    `).join('');
+}
+
+// 单曲优先发开关：只翻 isPriority，不碰 status
+async function toggleSetlistSongPriority(song) {
+    const showId = state.selectedSetlistShowId;
+    if (!showId) return;
+    const next = !getComboMeta(showId, song).isPriority;
+    updateComboMeta(showId, song, { isPriority: next });
+
     await saveState();
     renderSetlistView();
     updateDrawMetrics();
+    showToast(next ? `已把《${song}》标为优先发` : `已取消《${song}》的优先标记`, 'success');
 }
 
-function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo = null) {
+// 多选批量改状态：复用同一个浮层容器，ctx 打 bulk 标记
+function openSetlistBulkStatusMenu(btn) {
+    const songs = setlistSelectState.songs;
+    if (!songs.length) {
+        showToast('先勾选要改状态的曲目', 'info');
+        return;
+    }
+    if (setlistStatusMenuCtx && setlistStatusMenuCtx.bulkBtn === btn) {
+        closeSetlistStatusMenu();
+        return;
+    }
+
+    const el = ensureSetlistStatusMenuEl();
+    // 优先发已从浮层拆到操作条上的独立按钮，这里只渲染四档状态
+    el.innerHTML = buildSetlistStatusMenuHtml({ statusKey: null });
+    el.classList.remove('hidden');
+    positionSetlistStatusMenu(el, btn);
+
+    setlistStatusMenuCtx = { bulk: true, bulkBtn: btn, song: '' };
+    el.querySelectorAll('[data-setlist-status-opt]').forEach(item => {
+        item.onclick = async ev => {
+            ev.stopPropagation();
+            const key = item.dataset.setlistStatusOpt;
+            closeSetlistStatusMenu();
+            await bulkChangeSetlistStatus(key);
+        };
+    });
+}
+
+// 批量设置优先发：全优先则全部取消，否则全部置为优先
+async function bulkSetSetlistPriority() {
+    const showId = state.selectedSetlistShowId;
+    const songs = [...setlistSelectState.songs];
+    if (!showId || songs.length === 0) return;
+
+    const next = !songs.every(s => getComboMeta(showId, s).isPriority);
+    songs.forEach(song => updateComboMeta(showId, song, { isPriority: next }));
+
+    await saveState();
+    exitSetlistSelectMode(true);
+    renderSetlistView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+    showToast(next ? `已将 ${songs.length} 首标为优先发` : `已取消 ${songs.length} 首的优先标记`, 'success');
+}
+
+// 批量写入状态：一次保存一次重渲，与批量移除 / 批量排期行为保持一致（做完退出多选）
+async function bulkChangeSetlistStatus(statusKey) {
+    const showId = state.selectedSetlistShowId;
+    const songs = [...setlistSelectState.songs];
+    if (!showId || songs.length === 0) return;
+
+    songs.forEach(song => updateComboMeta(showId, song, { status: statusKey, snoozeUntil: null }));
+
+    await saveState();
+    exitSetlistSelectMode(true);
+    renderSetlistView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+
+    const label = (SETLIST_STATUS_OPTIONS.find(o => o.key === statusKey) || {}).title || statusKey;
+    showToast(`已将 ${songs.length} 首标为「${label}」`, 'success');
+}
+
+function closeSetlistStatusMenu() {
+    setlistStatusMenuCtx = null;
+    if (setlistStatusMenuEl) setlistStatusMenuEl.classList.add('hidden');
+}
+
+// =====================================================================
+// 状态键：单击 = 待办式打钩（一步完成），长按 0.4s = 原来的四档浮层
+// 按住按钮时先掐断冒泡，行级 600ms 长按多选抢不走这次操作
+// =====================================================================
+const SETLIST_STATUS_TAP_MS = 400;
+
+let setlistStatusTapTimer = null;
+let setlistStatusTapSong = '';
+let setlistStatusTapStart = null;
+let setlistStatusTapFired = false;
+let setlistStatusTapBound = false;
+
+// 一键完成 / 撤销：做完立刻划线变淡，不再需要「点开→选整」两步
+async function quickToggleSetlistDone(song) {
+    const showId = state.selectedSetlistShowId;
+    if (!showId || !song) return;
+
+    const cur = getComboMeta(showId, song).status;
+    const next = cur === 'full' ? 'pending' : 'full';
+
+    closeSetlistStatusMenu();
+    // 打钩才放动画；撤销是安静的，不顺带闪一下
+    setlistDoneAnimSong = next === 'full' ? song : null;
+    updateComboMeta(showId, song, { status: next, snoozeUntil: null });
+
+    await saveState();
+    renderSetlistView();
+    setlistDoneAnimSong = null;
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+}
+
+function bindSetlistStatusTap() {
+    const listEl = document.getElementById('setlist-songs-list');
+    if (!listEl || setlistStatusTapBound) return;
+    setlistStatusTapBound = true;
+
+    const statusBtnOf = target => (target && target.closest) ? target.closest('[data-setlist-status-btn]') : null;
+    const songOfBtn = btn => {
+        const row = btn && btn.closest ? btn.closest('[data-setlist-song]') : null;
+        return row ? (row.dataset.setlistSong || '') : '';
+    };
+    const clearTap = () => {
+        if (setlistStatusTapTimer) { clearTimeout(setlistStatusTapTimer); setlistStatusTapTimer = null; }
+        setlistStatusTapSong = '';
+        setlistStatusTapStart = null;
+        setlistStatusTapFired = false;
+    };
+
+    listEl.addEventListener('pointerdown', e => {
+        const btn = statusBtnOf(e.target);
+        if (!btn) return;
+        e.stopPropagation();
+        if (setlistSelectState.active) return;
+        const song = songOfBtn(btn);
+        if (!song) return;
+        if (setlistStatusMenuCtx && setlistStatusMenuCtx.btn !== btn) closeSetlistStatusMenu();
+        clearTap();
+        setlistStatusTapSong = song;
+        setlistStatusTapStart = { x: e.clientX, y: e.clientY };
+        setlistStatusTapTimer = setTimeout(() => {
+            setlistStatusTapTimer = null;
+            setlistStatusTapFired = true;
+            // 这 0.4 秒里列表若被重渲过，手里的按钮已脱离 DOM，rect 会全变 0、
+            // 浮层直接飞屏幕左上角；这里按歌名重新取一次锚点
+            let anchor = btn;
+            if (!anchor.isConnected) {
+                const rows = listEl.querySelectorAll('[data-setlist-song]');
+                for (let i = 0; i < rows.length; i++) {
+                    if (rows[i].dataset.setlistSong !== song) continue;
+                    const fresh = rows[i].querySelector('[data-setlist-status-btn]');
+                    if (fresh) anchor = fresh;
+                    break;
+                }
+            }
+            openSetlistStatusMenu(song, anchor);
+        }, SETLIST_STATUS_TAP_MS);
+    }, true);
+
+    // 按下后横向滑走（想滚列表 / 点到别的行）就当没点过，别弹浮层
+    listEl.addEventListener('pointermove', e => {
+        if (!setlistStatusTapSong || !setlistStatusTapStart) return;
+        const dx = e.clientX - setlistStatusTapStart.x;
+        const dy = e.clientY - setlistStatusTapStart.y;
+        if (Math.sqrt(dx * dx + dy * dy) > 12) clearTap();
+    }, true);
+
+    listEl.addEventListener('pointerup', e => {
+        if (!setlistStatusTapSong) return;
+        e.stopPropagation();
+        if (setlistStatusTapFired) { clearTap(); return; }   // 长按已经弹过浮层了
+        const song = songOfBtn(statusBtnOf(e.target)) || setlistStatusTapSong;
+        clearTap();
+        quickToggleSetlistDone(song);
+    }, true);
+
+    // 手指抬在列表外时兜底清定时器，避免延迟 0.4s 又冒出个浮层
+    document.addEventListener('pointerup', e => {
+        if (!setlistStatusTapSong) return;
+        if (listEl.contains(e.target)) return;
+        clearTap();
+    }, true);
+
+    listEl.addEventListener('pointercancel', () => clearTap(), true);
+
+    // 按住状态键时不出系统右键 / 长按菜单，更不能被行级长按带进多选
+    listEl.addEventListener('contextmenu', e => {
+        if (!statusBtnOf(e.target)) return;
+        e.preventDefault();
+        e.stopPropagation();
+    }, true);
+}
+
+function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo = null, pickMode = false, showHandle = false) {
     const meta = getComboMeta(showId, song);
     const isExcluded = meta.status === 'full' || meta.status === 'insufficient';
 
-    const statusOptions = [
-        { key: 'pending', label: '待', title: '待发', activeCls: 'bg-forest text-white' },
-        { key: 'clip', label: '片', title: '已发片段', activeCls: 'bg-sky-600 text-white' },
-        { key: 'full', label: '整', title: '已发整曲', activeCls: 'bg-emeraldok text-white' },
-        { key: 'insufficient', label: '缺', title: '素材不足', activeCls: 'bg-rose-600 text-white' }
-    ];
+    // 状态合一 + 待办式勾选：单击「未」= 直接标为已发整曲，已完成再点 = 撤销；
+    // 要选「片 / 缺」才需要长按 0.4 秒弹四档浮层（见 bindSetlistStatusTap）
+    const curOpt = SETLIST_STATUS_OPTIONS.find(o => o.key === meta.status) || SETLIST_STATUS_OPTIONS[0];
+    const isDone = meta.status === 'full';
+    const statusBtnHtml = `
+        <button type="button" data-setlist-status-btn data-status="${meta.status}" title="${isDone ? '点击撤销完成（长按选四档）' : '点击直接标为已发整曲（长按选四档）'}" class="setlist-status-current ${curOpt.cls}">${isDone ? SETLIST_STATUS_DONE_SVG : curOpt.label}</button>
+    `;
 
-    const pillsHtml = statusOptions.map(opt => {
-        const active = meta.status === opt.key;
-        return `
-            <button onclick="changeSetlistSongStatus('${escapeJs(song)}', '${opt.key}')" title="${opt.title}" class="w-5 h-5 rounded-full text-[10px] font-extrabold flex items-center justify-center transition cursor-pointer ${
-                active ? opt.activeCls : 'bg-white text-sage-muted hover:text-sage-ink border border-sage-border/80'
-            }">
-                ${opt.label}
-            </button>
-        `;
-    }).join('');
+    // 优先发：状态按钮左边的星标，空星=未标记，实心珊瑚星=已标记，点一下即切换
+    const starBtnHtml = `
+        <button type="button" data-setlist-star="${meta.isPriority ? '1' : '0'}" title="${meta.isPriority ? '已标为优先发，点击取消' : '标为优先发（不影响发布状态）'}" class="setlist-star-btn${meta.isPriority ? ' on' : ''}" onclick="toggleSetlistSongPriority('${escapeJs(song)}')">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.72 5.52 6.09.89-4.41 4.3 1.04 6.07L12 17.1l-5.44 2.88 1.04-6.07-4.41-4.3 6.09-.89z"/></svg>
+        </button>
+    `;
 
     let prefixBadgeHtml = '';
-    let rowTintCls = 'bg-sage-tint/75 border-sage-border';
+    let rowTintCls = 'setlist-row-regular';
 
     if (groupType === 'special') {
-        prefixBadgeHtml = `<span class="px-1 py-0.2 rounded bg-forest text-white text-[9px] font-extrabold shrink-0">限定</span>`;
-        rowTintCls = 'bg-forest-mist/60 border-forest/25';
+        // 单场限定是最强强调：琥珀黄底 + 古铜实线边 + 左侧色条，且不受发布状态覆盖
+        prefixBadgeHtml = `<span class="px-1.5 py-0.5 rounded bg-[#A87C2A] text-white text-[11px] font-extrabold shrink-0">限定</span>`;
+        rowTintCls = 'setlist-row-special';
     } else if (groupType === 'request' && reqInfo) {
+        // 点歌退到第二层：浅蓝底 + 中蓝描边，仅「点N」角标保留更重的颜色；
+        // 方位/网选没填就不占位（留空），要改点角标弹出设置面板
         prefixBadgeHtml = `
-            <span class="px-1 py-0.2 rounded bg-coral text-white text-[9px] font-extrabold shrink-0">点${reqInfo.order}</span>
-            <button onclick="cycleSetlistRequestZone('${escapeJs(song)}')" title="切换 A/B/C/D 方位或留空" class="px-1 py-0.2 rounded border text-[9px] font-bold shrink-0 cursor-pointer ${
-                reqInfo.zone ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-white border-sage-border text-sage-muted'
-            }">${reqInfo.zone ? reqInfo.zone : '位'}</button>
-            <button onclick="toggleSetlistRequestOnline('${escapeJs(song)}')" title="切换网选/现场" class="px-1 py-0.2 rounded border text-[9px] font-bold shrink-0 cursor-pointer ${
-                reqInfo.isOnline ? 'bg-purple-50 border-purple-200 text-purple-700' : 'bg-white border-sage-border text-sage-muted'
-            }">${reqInfo.isOnline ? '网' : '现'}</button>
+            <button type="button" data-req-meta-btn="1" onclick="openRequestMetaMenu('${escapeJs(song)}', this)" title="设置方位 / 网选·现场" class="setlist-req-badge shrink-0 cursor-pointer">点${reqInfo.order}</button>
+            ${reqInfo.zone ? `<span class="setlist-req-tag shrink-0" title="方位 ${escapeHtml(reqInfo.zone)}">${escapeHtml(reqInfo.zone)}</span>` : ''}
+            ${reqInfo.isOnline ? `<span class="setlist-req-tag is-online shrink-0" title="网选">网</span>` : ''}
         `;
-        rowTintCls = 'bg-coral-soft/40 border-coral/25';
+        rowTintCls = 'setlist-row-request';
+    } else if (meta.isPriority) {
+        // 常规组里打了星标的曲目：淡绿填充 + 绿描边，弱于限定的琥珀黄、强于普通常规
+        rowTintCls = 'setlist-row-regular-priority';
     }
 
-    if (isExcluded) {
+    // 限定（琥珀黄）/ 点歌（蓝）/ 常规星标（淡绿）是固定色层的行：
+    // 发布状态只压暗一点，底色调永不掉（星标行选的是「绿底优先」）
+    if (rowTintCls === 'setlist-row-special' || rowTintCls === 'setlist-row-request' || rowTintCls === 'setlist-row-regular-priority') {
+        if (isExcluded) rowTintCls += ' opacity-85';
+    } else if (isExcluded) {
         rowTintCls = 'bg-sage-tint/45 border-sage-border/60 opacity-75';
     } else if (meta.status === 'clip') {
         rowTintCls = 'bg-sky-50/55 border-sky-200';
     }
 
-    const noteChipHtml = meta.highlight
-        ? `<button onclick="editSetlistInlineNote('${escapeJs(song)}')" title="${escapeHtml(meta.highlight)}" class="max-w-[76px] truncate px-1 py-0.2 rounded bg-amberwarm-soft text-amberwarm-dark text-[9px] font-semibold shrink-0 cursor-pointer">${escapeHtml(meta.highlight)}</button>`
-        : `<button onclick="editSetlistInlineNote('${escapeJs(song)}')" title="添加亮点或备注" class="text-[10px] text-sage-muted/65 hover:text-forest shrink-0 cursor-pointer">+</button>`;
+    const cleanNote = (meta.highlight || '').trim();
+    const hasNote = cleanNote.length > 0;
+
+    const addPlusHtml = !hasNote
+        ? `<button onclick="editSetlistInlineNote('${escapeJs(song)}')" title="添加亮点或备注" class="text-[14px] font-bold text-sage-muted/75 hover:text-forest shrink-0 px-1 cursor-pointer">+</button>`
+        : '';
+
+    // 用 div 而非 button：Safari 里 <button> 上的 -webkit-line-clamp 常失效，会漏出全部行
+    const noteLineHtml = hasNote
+        ? `<div onclick="editSetlistInlineNote('${escapeJs(song)}')" title="${escapeHtml(cleanNote)}" class="setlist-note-scheme8">${escapeHtml(cleanNote)}</div>`
+        : '';
+
+    // 排期日期挪到右侧操作区（星标左边）：白底描边比原来的淡绿小字显眼得多
+    const schDate = getSongScheduledDate(showId, song);
+    const schBadgeHtml = schDate
+        ? `<span class="setlist-date-badge shrink-0" title="已排期 ${escapeHtml(schDate)}">${escapeHtml(schDate)}</span>`
+        : '';
+
+    // 多选态：行首多一个勾选圈，歌名不再触发改名（点整行即勾选）
+    const isPicked = pickMode && setlistSelectState.songs.includes(song);
+    const pickCircleHtml = pickMode
+        ? `<span data-setlist-check class="setlist-pick-circle${isPicked ? ' on' : ''}">${SETLIST_CHECK_SVG}</span>`
+        : '';
+    const nameCls = `text-[14px] font-extrabold truncate ${isExcluded ? 'line-through text-sage-muted' : 'text-sage-ink'}`;
+    const songNameHtml = pickMode
+        ? `<span data-setlist-name title="${escapeHtml(song)}" class="${nameCls}">${escapeHtml(song)}</span>`
+        : `<span onclick="openRenameModal('setlist', '${escapeJs(song)}')" title="${escapeHtml(song)}" class="${nameCls} cursor-pointer hover:text-forest">${escapeHtml(song)}</span>`;
+
+    // 「亮点」tab 专属：行首 ⠿ 把手，按住上下拖可手动排序；多选态不出现
+    const dragHandleHtml = (showHandle && !pickMode)
+        ? `<button type="button" data-hl-handle="1" title="按住上下拖动，调整「亮点」顺序" aria-label="拖动排序" class="hl-drag-handle"><svg viewBox="0 0 8 14" aria-hidden="true"><g fill="currentColor"><circle cx="2" cy="2" r="1.15"/><circle cx="6" cy="2" r="1.15"/><circle cx="2" cy="7" r="1.15"/><circle cx="6" cy="7" r="1.15"/><circle cx="2" cy="12" r="1.15"/><circle cx="6" cy="12" r="1.15"/></g></svg></button>`
+        : '';
+
+    // 刚打完钩的那一行，本次渲染带上一次性动画（勾弹出 + 绿光闪一下）
+    const donePopCls = (setlistDoneAnimSong === song) ? ' setlist-done-pop' : '';
 
     return `
-        <div class="px-2 py-1.5 rounded-xl border transition flex items-center justify-between gap-1 flex-nowrap min-w-0 ${rowTintCls}">
-            <div class="flex items-center gap-1 min-w-0 flex-1 flex-nowrap overflow-hidden">
-                <span class="w-4.5 h-4.5 px-1 rounded bg-white text-forest font-mono font-extrabold text-[10px] flex items-center justify-center shrink-0">
-                    ${rowNumber}
-                </span>
-                ${prefixBadgeHtml}
-                <span onclick="openRenameModal('setlist', '${escapeJs(song)}')" title="${escapeHtml(song)}" class="text-xs font-extrabold truncate cursor-pointer hover:text-forest ${isExcluded ? 'line-through text-sage-muted' : 'text-sage-ink'}">
-                    ${escapeHtml(song)}
-                </span>
-                ${meta.isPriority ? '<span class="text-[9px] shrink-0">🔥</span>' : ''}
-                ${noteChipHtml}
-                ${meta.isSnoozed ? '<span class="px-1 rounded bg-amberwarm-soft text-amberwarm-dark text-[9px] font-bold shrink-0">2d</span>' : ''}
-            </div>
+        <div data-setlist-song="${escapeHtml(song)}"${pickMode ? ' data-setlist-row="1"' : ''} class="px-2 py-1.5 rounded-xl border transition flex flex-col min-w-0 ${rowTintCls}${pickMode ? ' setlist-row-pick' : ''}${isPicked ? ' setlist-row-picked' : ''}${donePopCls}">
+            <div class="flex items-center justify-between gap-1.5 flex-nowrap min-w-0">
+                <div class="flex items-center gap-1.5 min-w-0 flex-1 flex-nowrap overflow-hidden">
+                    ${dragHandleHtml}
+                    ${pickCircleHtml}
+                    <span class="w-5 h-5 px-1 rounded-md bg-white text-forest font-mono font-extrabold text-[11px] flex items-center justify-center shrink-0${meta.isPriority ? ' setlist-num-priority' : ''}"${meta.isPriority ? ' title="优先发"' : ''}>
+                        ${rowNumber}
+                    </span>
+                    ${prefixBadgeHtml}
+                    ${songNameHtml}
+                    ${addPlusHtml}
+                    ${meta.isSnoozed ? '<span class="px-1.5 py-0.5 rounded bg-amberwarm-soft text-amberwarm-dark text-[11px] font-bold shrink-0">2d</span>' : ''}
+                </div>
 
-            <div class="flex items-center gap-0.5 shrink-0 flex-nowrap">
-                ${pillsHtml}
-                <button onclick="removeSetlistSongByGroup('${escapeJs(song)}', '${groupType}')" title="本场移除" class="p-0.5 rounded hover:bg-white text-sage-muted hover:text-coral transition ml-0.5 cursor-pointer">
-                    <i data-lucide="x" class="w-3 h-3"></i>
-                </button>
+                <div class="flex items-center gap-1 shrink-0 flex-nowrap">
+                    ${schBadgeHtml}
+                    ${starBtnHtml}
+                    ${statusBtnHtml}
+                </div>
             </div>
+            ${noteLineHtml}
         </div>
     `;
 }
@@ -1499,6 +3243,11 @@ function renderSetlistView() {
     if (diaryTa) {
         diaryTa.value = state.showNotes[showId] || '';
     }
+    const casualTa = document.getElementById('setlist-casual-textarea');
+    if (casualTa) {
+        casualTa.value = state.showCasualNotes[showId] || '';
+    }
+    syncCasualRedDots();
 
     const { specials, requests, regular } = getGroupedSetlistForShow(showId);
     const hasCustom = Boolean(state.showOverrides[showId]?.customList) || specials.length > 0 || requests.length > 0;
@@ -1530,65 +3279,624 @@ function renderSetlistView() {
     document.getElementById('prog-bar-clip').style.width = `${(clipCnt / safeTotal) * 100}%`;
     document.getElementById('prog-bar-insuff').style.width = `${(insuffCnt / safeTotal) * 100}%`;
 
+    renderSetlistCategoryTabs(showId, allSongs);
+
     const listEl = document.getElementById('setlist-songs-list');
+    bindSetlistLongPress();
+    bindSetlistStatusTap();
+    bindHighlightDrag();
+    updateSetlistSelectBar();
+
+    // 换了场次就退出多选，避免把上一场的勾选带进这一场
+    if (setlistSelectState.active && setlistSelectState.showId !== showId) {
+        exitSetlistSelectMode(true);
+    }
+
+    const activeFilter = window.__setlistActiveFilterTab || '全部';
+
+    // 「全部」tab 才显示本场亮点总结卡片（原先置顶在曲目明细之上，现在收进 summary 里）
+    const summaryBlock = document.getElementById('setlist-summary-block');
+    if (summaryBlock) summaryBlock.classList.toggle('hidden', activeFilter !== '全部');
+
     if (total === 0) {
-        listEl.innerHTML = `<div class="py-6 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">本场暂无曲目</div>`;
+        listEl.innerHTML = `<div class="py-6 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">本场暂无曲目</div>`;
         return;
     }
+
+    // 多选态直接在原界面上做：分组、两列、序号、状态键、× 全部保留，只在行首多一个勾选圈
+    const pickMode = setlistSelectState.active;
 
     let htmlParts = [];
     let seq = 1;
 
-    // 第一组：单场限定（最优先置顶）
-    if (specials.length > 0) {
-        htmlParts.push(`
-            <div class="flex items-center justify-between pt-0.5 pb-1">
-                <span class="text-[11px] font-extrabold text-forest flex items-center gap-1">
-                    <span class="w-1.5 h-1.5 rounded-full bg-forest"></span>
-                    <span>一、单场限定（最优先 · ${specials.length} 首）</span>
-                </span>
-                <button onclick="openSmartEntryModal('special')" class="text-[10px] font-bold text-forest hover:underline">+ 追加限定</button>
-            </div>
+    function buildTwoColumnSetlistHtml(itemsHtmlArray) {
+        const leftHtml = [];
+        const rightHtml = [];
+        itemsHtmlArray.forEach((htmlStr, idx) => {
+            if (idx % 2 === 0) leftHtml.push(htmlStr);
+            else rightHtml.push(htmlStr);
+        });
+        return `
             <div class="setlist-two-col-grid">
-                ${specials.map(song => renderSingleSetlistRowHtml(showId, song, seq++, 'special', null)).join('')}
+                <div class="setlist-col-column">${leftHtml.join('')}</div>
+                <div class="setlist-col-column">${rightHtml.join('')}</div>
             </div>
-        `);
+        `;
     }
 
-    // 第二组：点歌（第二优先）
-    if (requests.length > 0) {
-        htmlParts.push(`
-            <div class="flex items-center justify-between ${specials.length > 0 ? 'pt-2.5' : 'pt-0.5'} pb-1">
-                <span class="text-[11px] font-extrabold text-coral flex items-center gap-1">
-                    <span class="w-1.5 h-1.5 rounded-full bg-coral"></span>
-                    <span>二、现场与网选点歌（第二优先 · ${requests.length} 首）</span>
-                </span>
-                <button onclick="openSmartEntryModal('request')" class="text-[10px] font-bold text-coral hover:underline">+ 继续点歌</button>
-            </div>
-            <div class="setlist-two-col-grid">
-                ${requests.map(req => renderSingleSetlistRowHtml(showId, req.song, seq++, 'request', req)).join('')}
-            </div>
-        `);
-    }
+    if (activeFilter === '全部') {
+        if (specials.length > 0) {
+            const spRows = specials.map(song => renderSingleSetlistRowHtml(showId, song, seq++, 'special', null, pickMode));
+            htmlParts.push(`
+                <div class="flex items-center justify-between pt-0.5 pb-1">
+                    <span class="text-[13px] font-extrabold text-[#8C6516] flex items-center gap-1">
+                        <span class="w-2 h-2 rounded-full bg-[#A87C2A]"></span>
+                        <span>一、单场限定（最优先 · ${specials.length} 首）</span>
+                    </span>
+                    <button onclick="openSmartEntryModal('special')" class="text-[11.5px] font-bold text-[#8C6516] hover:underline">+ 追加限定</button>
+                </div>
+                ${buildTwoColumnSetlistHtml(spRows)}
+            `);
+        }
 
-    // 第三组：常规歌单
-    if (regular.length > 0) {
-        htmlParts.push(`
-            <div class="flex items-center justify-between ${(specials.length > 0 || requests.length > 0) ? 'pt-2.5' : 'pt-0.5'} pb-1">
-                <span class="text-[11px] font-extrabold text-sage-muted flex items-center gap-1">
-                    <span class="w-1.5 h-1.5 rounded-full bg-sage-muted"></span>
-                    <span>三、常规固定歌单（${regular.length} 首）</span>
-                </span>
-            </div>
-            <div class="setlist-two-col-grid">
-                ${regular.map(song => renderSingleSetlistRowHtml(showId, song, seq++, 'regular', null)).join('')}
-            </div>
-        `);
+        if (requests.length > 0) {
+            const reqRows = requests.map(req => renderSingleSetlistRowHtml(showId, req.song, seq++, 'request', req, pickMode));
+            htmlParts.push(`
+                <div class="flex items-center justify-between ${specials.length > 0 ? 'pt-2.5' : 'pt-0.5'} pb-1">
+                    <span class="text-[13px] font-extrabold text-[#3D6188] flex items-center gap-1">
+                        <span class="w-2 h-2 rounded-full bg-[#5C82AF]"></span>
+                        <span>二、现场与网选点歌（第二优先 · ${requests.length} 首）</span>
+                    </span>
+                    <button onclick="openSmartEntryModal('request')" class="text-[11.5px] font-bold text-[#3D6188] hover:underline">+ 继续点歌</button>
+                </div>
+                ${buildTwoColumnSetlistHtml(reqRows)}
+            `);
+        }
+
+        // 误删的常规曲：即使整组被删光也要留一个恢复入口，否则变成死路
+        const missingRegular = getMissingRegularSongs(showId);
+        if (regular.length > 0 || missingRegular.length > 0) {
+            const regRows = regular.map(song => renderSingleSetlistRowHtml(showId, song, seq++, 'regular', null, pickMode));
+            htmlParts.push(`
+                <div class="flex items-center justify-between ${(specials.length > 0 || requests.length > 0) ? 'pt-2.5' : 'pt-0.5'} pb-1">
+                    <span class="text-[13px] font-extrabold text-sage-muted flex items-center gap-1">
+                        <span class="w-1.5 h-1.5 rounded-full bg-sage-muted"></span>
+                        <span>三、常规固定歌单（${regular.length} 首）</span>
+                    </span>
+                    ${missingRegular.length > 0
+                        ? `<button onclick="restoreRegularSongsForShow('${escapeJs(showId)}')" title="把误删的常规曲补回来：${escapeHtml(missingRegular.join('、'))}" class="text-[11.5px] font-bold text-forest hover:underline">↩ 恢复被删的 ${missingRegular.length} 首</button>`
+                        : ''}
+                </div>
+                ${regRows.length > 0 ? buildTwoColumnSetlistHtml(regRows) : ''}
+            `);
+        }
+    } else {
+        // 「优先发」是「未发」的子视图；「亮点」跨所有状态、按用户手动排的顺序
+        let filteredSongs;
+        if (activeFilter === '优先发') {
+            filteredSongs = allSongs.filter(s => getSongClassification(showId, s) === '未发' && getComboMeta(showId, s).isPriority);
+        } else if (activeFilter === '亮点') {
+            filteredSongs = getHighlightOrderedSongs(showId, allSongs);
+        } else {
+            filteredSongs = allSongs.filter(s => getSongClassification(showId, s) === activeFilter);
+        }
+        if (filteredSongs.length === 0) {
+            const emptyLabel = activeFilter === '优先发'
+                ? '「优先发」下暂无曲目（点「未」左边的星标即可标记）'
+                : activeFilter === '亮点'
+                    ? '本场还没有写过备注的曲目（点歌名右边的「+」写一句就行）'
+                    : `「${escapeHtml(activeFilter)}」分类下暂无曲目`;
+            htmlParts.push(`<div class="py-5 text-center text-[12.5px] text-sage-muted">${emptyLabel}</div>`);
+        } else {
+            // 必须按真实分组传 groupType，否则限定 / 点歌的歌点 × 会找不到、删不掉
+            const inHighlightTab = activeFilter === '亮点';
+            const fRows = filteredSongs.map(s => renderSingleSetlistRowHtml(showId, s, seq++, detectSetlistGroupForSong(showId, s), null, pickMode, inHighlightTab));
+            htmlParts.push(buildTwoColumnSetlistHtml(fRows));
+        }
     }
 
     listEl.innerHTML = htmlParts.join('');
     lucide.createIcons();
 }
+
+window.__setlistActiveFilterTab = window.__setlistActiveFilterTab || '全部';
+
+// =====================================================================
+// 「亮点」tab 手动排序：每场存一个歌曲名数组，只有登记过的才有自定义位置，
+// 没登记过（新写备注的歌）按歌单原顺序追加到末尾；已不存在的条目自动忽略
+// =====================================================================
+function getHighlightOrderedSongs(showId, allSongs) {
+    const withNote = (allSongs || []).filter(s => ((getComboMeta(showId, s).highlight || '').trim()).length > 0);
+    const saved = (state.highlightOrder && Array.isArray(state.highlightOrder[showId]))
+        ? state.highlightOrder[showId]
+        : [];
+    const rank = new Map();
+    saved.forEach((name, idx) => { if (!rank.has(name)) rank.set(name, idx); });
+
+    return withNote
+        .map((song, idx) => ({ song, idx, r: rank.has(song) ? rank.get(song) : Number.MAX_SAFE_INTEGER }))
+        .sort((a, b) => (a.r - b.r) || (a.idx - b.idx))
+        .map(x => x.song);
+}
+
+// 把 dragSong 挪到 targetSong 前面 / 后面；基准用「当前可见顺序」，顺手把脏数据洗掉
+async function moveHighlightSong(showId, dragSong, targetSong, placeAfter) {
+    if (!showId || !dragSong || !targetSong || dragSong === targetSong) return false;
+    const order = getHighlightOrderedSongs(showId, getEffectiveSetlistForShow(showId));
+    const from = order.indexOf(dragSong);
+    if (from === -1) return false;
+    order.splice(from, 1);
+    let to = order.indexOf(targetSong);
+    if (to === -1) return false;
+    if (placeAfter) to += 1;
+    order.splice(to, 0, dragSong);
+
+    state.highlightOrder[showId] = order.slice();
+    await saveState();
+    renderSetlistView();
+    showToast('「亮点」顺序已保存', 'success');
+    return true;
+}
+
+// 拖拽排序：只有「亮点」tab 的 ⠿ 把手能起手，抓在捕获阶段，避免触发长按多选
+let hlDragCtx = null;
+let hlDragBound = false;
+
+function bindHighlightDrag() {
+    const listEl = document.getElementById('setlist-songs-list');
+    if (!listEl || hlDragBound) return;
+    hlDragBound = true;
+
+    const clearMarks = () => {
+        document.querySelectorAll('.hl-drop-before, .hl-drop-after').forEach(el => {
+            el.classList.remove('hl-drop-before', 'hl-drop-after');
+        });
+    };
+    const rowAt = (x, y) => {
+        const el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;
+        return el && el.closest ? el.closest('[data-setlist-song]') : null;
+    };
+    const onMove = e => {
+        if (!hlDragCtx) return;
+        if (!hlDragCtx.moved) {
+            if (Math.hypot(e.clientX - hlDragCtx.startX, e.clientY - hlDragCtx.startY) < 6) return;
+            hlDragCtx.moved = true;
+            if (hlDragCtx.rowEl) hlDragCtx.rowEl.classList.add('hl-dragging');
+            try { if (navigator.vibrate) navigator.vibrate(8); } catch (err) {}
+        }
+        e.preventDefault();
+        // 拖到视口上下边缘时滚一滚，长列表也能挪到底
+        if (e.clientY > window.innerHeight - 70) window.scrollBy(0, 10);
+        else if (e.clientY < 70) window.scrollBy(0, -10);
+        clearMarks();
+        const row = rowAt(e.clientX, e.clientY);
+        if (row && row !== hlDragCtx.rowEl) {
+            const r = row.getBoundingClientRect();
+            row.classList.add(e.clientX > r.left + r.width / 2 ? 'hl-drop-after' : 'hl-drop-before');
+        }
+    };
+    const onUp = async e => {
+        const ctx = finishDrag();
+        if (!ctx || !ctx.moved) return;
+        const row = rowAt(e.clientX, e.clientY);
+        if (!row) return;
+        const targetSong = row.dataset.setlistSong || '';
+        if (!targetSong || targetSong === ctx.song) return;
+        const r = row.getBoundingClientRect();
+        await moveHighlightSong(ctx.showId, ctx.song, targetSong, e.clientX > r.left + r.width / 2);
+    };
+    const onCancel = () => { finishDrag(); };
+    function finishDrag() {
+        clearMarks();
+        const ctx = hlDragCtx;
+        hlDragCtx = null;
+        if (ctx && ctx.rowEl) ctx.rowEl.classList.remove('hl-dragging');
+        document.removeEventListener('pointermove', onMove, true);
+        document.removeEventListener('pointerup', onUp, true);
+        document.removeEventListener('pointercancel', onCancel, true);
+        return ctx;
+    }
+
+    listEl.addEventListener('pointerdown', e => {
+        const handle = e.target && e.target.closest ? e.target.closest('[data-hl-handle]') : null;
+        if (!handle) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const row = handle.closest('[data-setlist-song]');
+        const showId = state.selectedSetlistShowId;
+        if (!row || !showId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        hlDragCtx = {
+            song: row.dataset.setlistSong || '',
+            showId,
+            rowEl: row,
+            startX: e.clientX,
+            startY: e.clientY,
+            moved: false
+        };
+        document.addEventListener('pointermove', onMove, true);
+        document.addEventListener('pointerup', onUp, true);
+        document.addEventListener('pointercancel', onCancel, true);
+    }, true);
+}
+
+function getSongScheduledDate(showId, songName) {
+    return (state.songScheduleDates && state.songScheduleDates[showId] && state.songScheduleDates[showId][songName]) || '';
+}
+
+function setSongScheduledDate(showId, songName, dateStr) {
+    if (!showId || !songName) return;
+    if (!state.songScheduleDates || typeof state.songScheduleDates !== 'object') {
+        state.songScheduleDates = {};
+    }
+    if (!state.songScheduleDates[showId] || typeof state.songScheduleDates[showId] !== 'object') {
+        state.songScheduleDates[showId] = {};
+    }
+    if (dateStr) state.songScheduleDates[showId][songName] = dateStr;
+    else delete state.songScheduleDates[showId][songName];
+}
+
+// 分类五档：未发（含原「待发」）/ 片段 / 整曲 / 不足 / 暂缓
+// 「优先发」不是独立分类，而是「未发」里的子视图：只筛还没发且打了优先标记的曲子
+// 「全部」= 本场 summary（亮点总结 + 限定/点歌/常规全景），「亮点」= 写过备注的曲目
+const SETLIST_FILTER_TABS = ['全部', '亮点', '优先发', '未发', '片段', '整曲', '不足', '暂缓'];
+
+function getSongClassification(showId, song) {
+    const m = getComboMeta(showId, song);
+    const st = m.status || 'pending';
+    if (st === 'clip') return '片段';
+    if (st === 'deferred') return '暂缓';
+    if (st === 'full') return '整曲';
+    if (st === 'insufficient') return '不足';
+    // 待发（isPriority / isWantToPost / 已排期）不再单列，统一归入未发
+    return '未发';
+}
+
+// =====================================================================
+// 歌单页 · 长按多选 + 批量排期
+// 状态只活在内存里（不进存档、不进云端），退出即清
+// =====================================================================
+const SETLIST_CHECK_SVG = '<svg viewBox="0 0 10 10" class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 5.2L4 7.2L8 3"/></svg>';
+
+let setlistSelectState = { active: false, showId: '', songs: [] };
+let setlistScheduleCursor = new Date();
+let setlistLongPressBound = false;
+let setlistPressTimer = null;
+let setlistPressStart = null;
+
+// 长按 / 右键进入多选：一次绑定在列表容器上，避免给每个行挂监听
+function bindSetlistLongPress() {
+    const listEl = document.getElementById('setlist-songs-list');
+    if (!listEl || setlistLongPressBound) return;
+    setlistLongPressBound = true;
+
+    const LONG_PRESS_MS = 600;
+    const MOVE_TOLERANCE = 12;
+
+    const clearPress = () => {
+        if (setlistPressTimer) { clearTimeout(setlistPressTimer); setlistPressTimer = null; }
+        setlistPressStart = null;
+    };
+    const rowSongOf = target => {
+        const row = target && target.closest ? target.closest('[data-setlist-song]') : null;
+        return row ? (row.dataset.setlistSong || '') : '';
+    };
+
+    listEl.addEventListener('pointerdown', e => {
+        if (setlistSelectState.active) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const song = rowSongOf(e.target);
+        if (!song) return;
+        clearPress();
+        setlistPressStart = { x: e.clientX, y: e.clientY };
+        setlistPressTimer = setTimeout(() => {
+            setlistPressTimer = null;
+            const showId = state.selectedSetlistShowId;
+            if (!showId || !song) return;
+            enterSetlistSelectMode(showId, song);
+        }, LONG_PRESS_MS);
+    });
+
+    listEl.addEventListener('pointermove', e => {
+        if (!setlistPressStart) return;
+        const dx = e.clientX - setlistPressStart.x;
+        const dy = e.clientY - setlistPressStart.y;
+        if (Math.sqrt(dx * dx + dy * dy) > MOVE_TOLERANCE) clearPress();
+    });
+
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(evt => {
+        listEl.addEventListener(evt, clearPress);
+    });
+
+    // 桌面右键 = 长按；移动端长按可能触发系统菜单，一并吞掉
+    listEl.addEventListener('contextmenu', e => {
+        const song = rowSongOf(e.target);
+        if (!song) return;
+        e.preventDefault();
+        if (setlistSelectState.active) return;
+        const showId = state.selectedSetlistShowId;
+        if (showId) enterSetlistSelectMode(showId, song);
+    });
+
+    // 多选态：整行可点即勾选；状态键 / 移除 / 备注 / 改名等按钮各管自己，不参与勾选
+    listEl.addEventListener('click', e => {
+        if (!setlistSelectState.active) return;
+        if (e.target.closest('button')) return;
+        const row = e.target.closest('[data-setlist-row]');
+        if (!row) return;
+        const song = row.dataset.setlistSong || '';
+        if (!song) return;
+        toggleSetlistSelectSong(song);
+    });
+}
+
+function enterSetlistSelectMode(showId, song) {
+    if (!showId) return;
+    setlistSelectState.active = true;
+    setlistSelectState.showId = showId;
+    setlistSelectState.songs = song ? [song] : [];
+    closeSetlistScheduleModal();
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try { navigator.vibrate(15); } catch (e) { /* 震动失败不影响流程 */ }
+    }
+    renderSetlistView();
+}
+
+function exitSetlistSelectMode(skipRender) {
+    if (!setlistSelectState.active) return;
+    setlistSelectState.active = false;
+    setlistSelectState.showId = '';
+    setlistSelectState.songs = [];
+    closeSetlistScheduleModal();
+    updateSetlistSelectBar();
+    if (!skipRender) renderSetlistView();
+}
+
+function toggleSetlistSelectSong(song) {
+    if (!setlistSelectState.active) return;
+    const idx = setlistSelectState.songs.indexOf(song);
+    if (idx === -1) setlistSelectState.songs.push(song);
+    else setlistSelectState.songs.splice(idx, 1);
+    syncSetlistSelectRows();
+    updateSetlistSelectBar();
+}
+
+function toggleSetlistSelectAll() {
+    const listEl = document.getElementById('setlist-songs-list');
+    if (!listEl) return;
+    const songs = Array.from(listEl.querySelectorAll('[data-setlist-row]')).map(r => r.dataset.setlistSong).filter(Boolean);
+    if (songs.length === 0) return;
+    const allOn = songs.every(s => setlistSelectState.songs.includes(s));
+    setlistSelectState.songs = allOn ? [] : songs.slice();
+    syncSetlistSelectRows();
+    updateSetlistSelectBar();
+}
+
+// 只切换选中态样式与勾选圈，不重写整行 className（否则会冲掉按状态算好的底色）
+function syncSetlistSelectRows() {
+    const listEl = document.getElementById('setlist-songs-list');
+    if (!listEl) return;
+    listEl.querySelectorAll('[data-setlist-row]').forEach(row => {
+        const on = setlistSelectState.songs.includes(row.dataset.setlistSong || '');
+        row.classList.toggle('setlist-row-picked', on);
+        const box = row.querySelector('[data-setlist-check]');
+        if (box) box.classList.toggle('on', on);
+    });
+}
+
+function updateSetlistSelectBar() {
+    const bar = document.getElementById('setlist-select-bar');
+    if (!bar) return;
+    bar.classList.toggle('hidden', !setlistSelectState.active);
+    // 操作条浮在底部，选中态给列表补足留白，避免最后两行被盖住
+    const listEl = document.getElementById('setlist-songs-list');
+    if (listEl) listEl.classList.toggle('setlist-list-pb', setlistSelectState.active);
+    const count = setlistSelectState.songs.length;
+    const countEl = document.getElementById('setlist-select-count');
+    if (countEl) countEl.textContent = `已选 ${count} 首`;
+    const btn = document.getElementById('setlist-select-schedule-btn');
+    if (btn) btn.disabled = count === 0;
+
+    // 优先按钮：选中曲目全部已优先 → 显示「取消优先」并珊瑚高亮；否则显示「优先」
+    const priBtn = document.getElementById('setlist-select-pri-btn');
+    if (priBtn) {
+        const showId = state.selectedSetlistShowId;
+        const allPri = count > 0 && setlistSelectState.songs.every(s => getComboMeta(showId, s).isPriority);
+        priBtn.classList.toggle('on', allPri);
+        priBtn.textContent = allPri ? '取消优先' : '优先';
+        priBtn.disabled = count === 0;
+    }
+}
+
+function openSetlistScheduleModal() {
+    const modal = document.getElementById('setlist-schedule-modal');
+    if (!modal) return;
+    const songs = setlistSelectState.songs;
+    if (songs.length === 0) {
+        showToast('先勾选要排期的曲目', 'info');
+        return;
+    }
+    const countEl = document.getElementById('ssm-count');
+    if (countEl) countEl.textContent = songs.length;
+    const previewEl = document.getElementById('ssm-songs-preview');
+    if (previewEl) {
+        previewEl.textContent = songs.length <= 5
+            ? songs.join(' · ')
+            : `${songs.slice(0, 5).join(' · ')} 等 ${songs.length} 首`;
+    }
+    setlistScheduleCursor = new Date();
+    renderSetlistScheduleCalendar();
+    modal.classList.remove('hidden');
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function closeSetlistScheduleModal() {
+    const modal = document.getElementById('setlist-schedule-modal');
+    if (modal) modal.classList.add('hidden');
+}
+
+function shiftSetlistScheduleMonth(delta) {
+    const d = new Date(setlistScheduleCursor.getFullYear(), setlistScheduleCursor.getMonth() + Number(delta || 0), 1);
+    setlistScheduleCursor = d;
+    renderSetlistScheduleCalendar();
+}
+
+function renderSetlistScheduleCalendar() {
+    const grid = document.getElementById('ssm-day-grid');
+    const label = document.getElementById('ssm-month-label');
+    if (!grid) return;
+
+    const year = setlistScheduleCursor.getFullYear();
+    const month = setlistScheduleCursor.getMonth();
+    if (label) label.textContent = `${year} 年 ${month + 1} 月`;
+
+    const firstWeekday = new Date(year, month, 1).getDay();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const todayStr = getTodayStr();
+
+    const cells = [];
+    for (let i = 0; i < firstWeekday; i++) cells.push('<span></span>');
+
+    for (let day = 1; day <= daysInMonth; day++) {
+        const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        const plannedCount = Array.isArray(state.schedules[iso]) ? state.schedules[iso].length : 0;
+        const isToday = iso === todayStr;
+        cells.push(`
+            <button type="button" onclick="applyBulkScheduleToDate('${iso}')" class="py-1 rounded-lg flex flex-col items-center gap-0.5 transition cursor-pointer ${isToday ? 'border border-coral text-coral' : 'text-sage-ink hover:bg-forest-mist'}">
+                <span class="font-mono text-[13px] font-extrabold leading-none">${day}</span>
+                <span class="text-[10px] leading-none ${plannedCount ? 'text-forest font-bold' : 'text-transparent'}">${plannedCount || 0}</span>
+            </button>
+        `);
+    }
+
+    grid.innerHTML = cells.join('');
+}
+
+// 批量写入：排期工作台任务 + 歌单页日期标记，两处都写
+async function applyBulkScheduleToDate(dateStr) {
+    if (!dateStr) return;
+    const showId = setlistSelectState.showId || state.selectedSetlistShowId;
+    const songs = setlistSelectState.songs.slice();
+    if (!showId || songs.length === 0) {
+        showToast('还没有勾选曲目', 'info');
+        return;
+    }
+
+    const shortStr = scheduleShortDate(dateStr);
+    let added = 0;
+    let existed = 0;
+    let moved = 0;
+    const blockedAt = [];
+
+    songs.forEach(song => {
+        const r = writeScheduleEntryToDate(showId, song, dateStr, 'pending');
+        if (r.moved) moved++;
+        else if (r.added) added++;
+        if (r.skipped) existed++;
+        if (r.blocked) blockedAt.push({ song, atDate: r.atDate });
+        setSongScheduledDate(showId, song, shortStr);
+    });
+
+    closeSetlistScheduleModal();
+    exitSetlistSelectMode(true);
+
+    await saveState();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    updateDrawMetrics();
+
+    const parts = [];
+    if (added > 0) parts.push(`已排入 ${added} 首`);
+    if (moved > 0) parts.push(`${moved} 首从过期日期挪来`);
+    if (existed > 0) parts.push(`${existed} 首本来就在这天`);
+    if (blockedAt.length > 0) {
+        const dates = Array.from(new Set(blockedAt.map(b => b.atDate))).map(scheduleShortDate).join('、');
+        parts.push(`${blockedAt.length} 首已排在 ${dates}（未过期）`);
+    }
+
+    if (parts.length === 0) return;
+    const tone = blockedAt.length > 0 ? 'warning' : 'success';
+    showToast(`${parts.join('，')}（${shortStr}）`, tone);
+}
+
+function renderSetlistCategoryTabs(showId, allSongs) {
+    const tabsEl = document.getElementById('setlist-category-tabs');
+    if (!tabsEl) return;
+
+    // 旧版存着「优先发 / 待发 / 全部歌单」的话，改版后这些键已不存在，回落到 summary 视图
+    if (!SETLIST_FILTER_TABS.includes(window.__setlistActiveFilterTab)) {
+        window.__setlistActiveFilterTab = '全部';
+    }
+
+    const counts = { '全部': allSongs.length };
+    SETLIST_FILTER_TABS.forEach(name => { if (name !== '全部') counts[name] = 0; });
+    allSongs.forEach(s => {
+        const c = getSongClassification(showId, s);
+        const m = getComboMeta(showId, s);
+        counts[c] = (counts[c] || 0) + 1;
+        // 「优先发」只数「未发」里的优先曲，不与片段/整曲/不足重复计
+        if (c === '未发' && m.isPriority) counts['优先发']++;
+        // 「亮点」跨所有状态：只要写过备注就进来（和「全部」一样是横切视图）
+        if ((m.highlight || '').trim()) counts['亮点']++;
+    });
+
+    // 顺序：「全部」（summary）和「亮点」放最前，其余分类按状态排
+    tabsEl.innerHTML = SETLIST_FILTER_TABS.map(name => {
+        const active = window.__setlistActiveFilterTab === name;
+        return `<button type="button" onclick="window.__setlistActiveFilterTab='${escapeJs(name)}'; renderSetlistView();" class="px-2.5 py-1 rounded-full text-[12px] font-bold transition cursor-pointer ${active ? 'bg-forest text-white' : 'bg-sage-tint hover:bg-forest-mist text-sage-ink border border-sage-border'}">${escapeHtml(name)} <span class="text-[11px] opacity-80">${counts[name] || 0}</span></button>`;
+    }).join('');
+}
+
+function toggleNotesCasualDrawer() {
+    const d = document.getElementById('notes-casual-drawer');
+    if (d) d.classList.toggle('hidden');
+}
+
+function toggleSetlistCasualDrawer() {
+    const d = document.getElementById('setlist-casual-drawer');
+    if (d) d.classList.toggle('hidden');
+}
+
+function syncCasualRedDots() {
+    const showId = state.selectedNotesShowId || state.selectedSetlistShowId;
+    const hasCasual = Boolean(((state.showCasualNotes && state.showCasualNotes[showId]) || '').trim());
+    const d1 = document.getElementById('notes-casual-red-dot');
+    const d2 = document.getElementById('setlist-casual-red-dot');
+    if (d1) d1.classList.toggle('hidden', !hasCasual);
+    if (d2) d2.classList.toggle('hidden', !hasCasual);
+}
+
+async function clearNotesCasualJotting() {
+    const showId = state.selectedNotesShowId;
+    if (!showId) return;
+    delete state.showCasualNotes[showId];
+    const nTa = document.getElementById('notes-casual-jotting-textarea');
+    const sTa = document.getElementById('setlist-casual-textarea');
+    if (nTa) nTa.value = '';
+    if (sTa && state.selectedSetlistShowId === showId) sTa.value = '';
+    const d = document.getElementById('notes-casual-drawer');
+    if (d) d.classList.add('hidden');
+    syncCasualRedDots();
+    await saveState();
+    showToast('已清空散场随笔，红点已隐藏', 'info');
+}
+
+async function clearSetlistCasualJotting() {
+    const showId = state.selectedSetlistShowId;
+    if (!showId) return;
+    delete state.showCasualNotes[showId];
+    const sTa = document.getElementById('setlist-casual-textarea');
+    const nTa = document.getElementById('notes-casual-jotting-textarea');
+    if (sTa) sTa.value = '';
+    if (nTa && state.selectedNotesShowId === showId) nTa.value = '';
+    const d = document.getElementById('setlist-casual-drawer');
+    if (d) d.classList.add('hidden');
+    syncCasualRedDots();
+    await saveState();
+    showToast('已清空散场随笔，红点已隐藏', 'info');
+}
+
 
 function handleSetlistShowChange() {
     state.selectedSetlistShowId = document.getElementById('setlist-show-select').value;
@@ -1620,9 +3928,19 @@ function ensureShowOverrideList(showId) {
     return state.showOverrides[showId].customList;
 }
 
-async function removeSetlistSongByGroup(songName, groupType) {
+async function removeSetlistSongByGroup(songName, groupType, silent = false) {
     const showId = state.selectedSetlistShowId;
     if (!showId) return;
+
+    // 单条删除也要确认；批量入口传 silent=true，由调用方统一弹一次，避免弹 N 次
+    if (!silent) {
+        const ok = await confirmDialog({
+            title: `从本场移除《${songName}》？`,
+            desc: '常规曲目移除后，可在「常规固定歌单」标题旁点「恢复」找回。',
+            confirmText: '移除此曲'
+        });
+        if (!ok) return;
+    }
 
     if (groupType === 'special' && Array.isArray(state.showSpecials[showId])) {
         state.showSpecials[showId] = state.showSpecials[showId].filter(s => s !== songName);
@@ -1635,11 +3953,173 @@ async function removeSetlistSongByGroup(songName, groupType) {
         if (pos !== -1) list.splice(pos, 1);
     }
 
+    if (silent) return;   // 批量移除时由调用方统一保存与重渲
+
     await saveState();
     renderSetlistView();
     renderFocusBannerAndInventory();
     updateDrawMetrics();
     showToast(`已从本场移除《${songName}》`, 'info');
+}
+
+// =====================================================================
+// 通用确认弹窗：所有删除动作先过这里，Promise 化（true=确认，false=取消）
+// =====================================================================
+let confirmResolve = null;
+let confirmModalBound = false;
+
+function confirmDialog({ title = '确认删除？', desc = '', confirmText = '确认删除', danger = true } = {}) {
+    const modal = document.getElementById('confirm-modal');
+    if (!modal) return Promise.resolve(true);   // 兜底：没有弹窗节点就直接执行
+
+    // 上一个还没作答就又弹：把上一次当取消，避免 Promise 永远挂着
+    if (confirmResolve) {
+        const prev = confirmResolve;
+        confirmResolve = null;
+        prev(false);
+    }
+
+    const titleEl = document.getElementById('confirm-title');
+    const descEl = document.getElementById('confirm-desc');
+    const okBtn = document.getElementById('confirm-ok-btn');
+    const iconBox = document.getElementById('confirm-icon-box');
+
+    if (titleEl) titleEl.textContent = title;
+    if (descEl) {
+        descEl.textContent = desc;
+        descEl.classList.toggle('hidden', !desc);
+    }
+    if (okBtn) {
+        okBtn.textContent = confirmText;
+        okBtn.className = danger
+            ? 'flex-1 py-2.5 rounded-xl bg-rose-600 text-white text-[13px] font-extrabold hover:bg-rose-700 transition cursor-pointer'
+            : 'flex-1 py-2.5 rounded-xl bg-coral text-white text-[13px] font-extrabold hover:bg-coral-hover transition cursor-pointer';
+    }
+    if (iconBox) {
+        iconBox.className = danger
+            ? 'w-8 h-8 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0'
+            : 'w-8 h-8 rounded-xl bg-amberwarm-soft text-amberwarm-dark flex items-center justify-center shrink-0';
+    }
+
+    modal.classList.remove('hidden');
+    if (window.lucide && lucide.createIcons) lucide.createIcons();
+    bindConfirmModalOnce();
+
+    return new Promise(res => { confirmResolve = res; });
+}
+
+function resolveConfirmDialog(ok) {
+    const modal = document.getElementById('confirm-modal');
+    if (modal) modal.classList.add('hidden');
+    const r = confirmResolve;
+    confirmResolve = null;
+    if (r) r(Boolean(ok));
+}
+
+function bindConfirmModalOnce() {
+    if (confirmModalBound) return;
+    confirmModalBound = true;
+    const modal = document.getElementById('confirm-modal');
+    if (!modal) return;
+    // 点遮罩 = 取消（点卡片内部不算）
+    modal.addEventListener('pointerdown', e => {
+        if (e.target === modal) resolveConfirmDialog(false);
+    });
+    document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && confirmResolve) resolveConfirmDialog(false);
+    });
+}
+
+// 批量删除时的歌名摘要：超过 3 首只列前 3 首
+function summarizeSongNames(names, max = 3) {
+    if (names.length <= max) return names.join('、');
+    return `${names.slice(0, max).join('、')} 等 ${names.length} 首`;
+}
+
+// 判断某首歌当前属于哪一组（限定 / 点歌 / 常规），批量移除时用
+function detectSetlistGroupForSong(showId, songName) {
+    if ((state.showSpecials[showId] || []).includes(songName)) return 'special';
+    if ((state.showRequests[showId] || []).some(r => r.song === songName)) return 'request';
+    return 'regular';
+}
+
+// 纯基准常规歌单（忽略本场 customList）：临时摘掉 override 让规则重新推演一遍
+function computeBaseRegularList(showId) {
+    const had = Object.prototype.hasOwnProperty.call(state.showOverrides, showId);
+    const saved = state.showOverrides[showId];
+    delete state.showOverrides[showId];
+    let base = [];
+    try {
+        base = getBaseRegularSetlistForShow(showId);
+    } finally {
+        if (had) state.showOverrides[showId] = saved;
+    }
+    return base;
+}
+
+// 本场常规分组里「被删掉」的曲目（基准有、当前没有）；没有 override 说明没删过
+function getMissingRegularSongs(showId) {
+    const over = state.showOverrides[showId];
+    if (!over || !Array.isArray(over.customList)) return [];
+    const cur = new Set(over.customList);
+    return computeBaseRegularList(showId).filter(s => !cur.has(s));
+}
+
+// 把被删的常规曲按基准顺序补回来；限定/点歌完全不动
+async function restoreRegularSongsForShow(showId) {
+    const targetId = showId || state.selectedSetlistShowId;
+    if (!targetId) return;
+
+    const missing = getMissingRegularSongs(targetId);
+    if (missing.length === 0) {
+        showToast('常规歌单没有缺失曲目', 'info');
+        return;
+    }
+
+    const ok = await confirmDialog({
+        title: `恢复 ${missing.length} 首常规曲目？`,
+        desc: `《${summarizeSongNames(missing)}》。只补常规分组，限定和点歌不受影响。`,
+        confirmText: `恢复 ${missing.length} 首`,
+        danger: false
+    });
+    if (!ok) return;
+
+    const list = ensureShowOverrideList(targetId);
+    const base = computeBaseRegularList(targetId);
+    const manualOnly = list.filter(s => !base.includes(s));   // 用户手动加过、基准里没有的
+    state.showOverrides[targetId].customList = [...base, ...manualOnly];
+
+    await saveState();
+    renderSetlistView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+    showToast(`已恢复 ${missing.length} 首常规曲目`, 'success');
+}
+
+// 多选态批量移除：先确认一次，再逐条静默删，最后统一保存 + 重渲 + 一条 toast
+async function bulkRemoveSetlistSongs() {
+    const showId = state.selectedSetlistShowId;
+    const songs = [...setlistSelectState.songs];
+    if (!showId || songs.length === 0) {
+        showToast('先勾选要移除的曲目', 'info');
+        return;
+    }
+
+    const ok = await confirmDialog({
+        title: `从本场移除 ${songs.length} 首？`,
+        desc: `《${summarizeSongNames(songs)}》。移除后可在「常规固定歌单」标题旁点「恢复」找回常规曲目。`,
+        confirmText: `移除 ${songs.length} 首`
+    });
+    if (!ok) return;
+
+    songs.forEach(song => removeSetlistSongByGroup(song, detectSetlistGroupForSong(showId, song), true));
+
+    await saveState();
+    exitSetlistSelectMode(true);
+    renderSetlistView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+    showToast(`已移除 ${songs.length} 首`, 'info');
 }
 
 async function resetCurrentShowOverride() {
@@ -1660,10 +4140,10 @@ function openRenameModal(mode, oldName, baseIndex = -1) {
     document.getElementById('rename-modal-input').value = oldName;
     const scopeBox = document.getElementById('rename-scope-options');
     scopeBox.innerHTML = mode === 'base'
-        ? `<button onclick="confirmRenameSong('global-base')" class="w-full py-2.5 rounded-full bg-forest hover:bg-forest-light text-white text-xs font-bold transition">保存基准歌名修改</button>`
+        ? `<button onclick="confirmRenameSong('global-base')" class="w-full py-2.5 rounded-full bg-forest hover:bg-forest-light text-white text-[13px] font-bold transition">保存基准歌名修改</button>`
         : `
-            <button onclick="confirmRenameSong('show-only')" class="w-full py-2.5 rounded-full bg-forest hover:bg-forest-light text-white text-xs font-bold transition">仅修改本场歌单</button>
-            <button onclick="confirmRenameSong('global-base')" class="w-full py-2 rounded-full bg-sage-tint hover:bg-[#E1E8E4] text-sage-ink text-xs font-bold transition">同步修改默认基准歌单</button>
+            <button onclick="confirmRenameSong('show-only')" class="w-full py-2.5 rounded-full bg-forest hover:bg-forest-light text-white text-[13px] font-bold transition">仅修改本场歌单</button>
+            <button onclick="confirmRenameSong('global-base')" class="w-full py-2 rounded-full bg-sage-tint hover:bg-[#E1E8E4] text-sage-ink text-[13px] font-bold transition">同步修改默认基准歌单</button>
         `;
     document.getElementById('rename-modal').classList.remove('hidden');
 }
@@ -1718,18 +4198,29 @@ function setCalSubMode(mode) {
     document.querySelectorAll('.cal-submode-btn').forEach(btn => {
         const active = btn.dataset.calsub === mode;
         btn.className = active
-            ? 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-xs font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1.5 transition'
-            : 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-xs font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1.5 transition';
+            ? 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1.5 transition'
+            : 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1.5 transition';
     });
 
+    const tlEl = document.getElementById('cal-timeline-subview');
+    const moEl = document.getElementById('cal-month-subview');
+    const stEl = document.getElementById('cal-stats-subview');
+
     if (mode === 'timeline') {
-        document.getElementById('cal-timeline-subview').classList.remove('hidden');
-        document.getElementById('cal-month-subview').classList.add('hidden');
+        if (tlEl) tlEl.classList.remove('hidden');
+        if (moEl) moEl.classList.add('hidden');
+        if (stEl) stEl.classList.add('hidden');
         renderPublishTimelineView();
-    } else {
-        document.getElementById('cal-timeline-subview').classList.add('hidden');
-        document.getElementById('cal-month-subview').classList.remove('hidden');
+    } else if (mode === 'month') {
+        if (tlEl) tlEl.classList.add('hidden');
+        if (moEl) moEl.classList.remove('hidden');
+        if (stEl) stEl.classList.add('hidden');
         renderCalendarMonthGrid();
+    } else {
+        if (tlEl) tlEl.classList.add('hidden');
+        if (moEl) moEl.classList.add('hidden');
+        if (stEl) stEl.classList.remove('hidden');
+        renderPublishStatsView();
     }
     lucide.createIcons();
 }
@@ -1739,15 +4230,16 @@ function setTimelineFilter(filter) {
     document.querySelectorAll('.tl-filter-btn').forEach(btn => {
         const active = btn.dataset.tlfilter === filter;
         btn.className = active
-            ? 'tl-filter-btn px-2.5 py-1 rounded-full text-[11px] font-bold bg-forest text-white transition'
-            : 'tl-filter-btn px-2.5 py-1 rounded-full text-[11px] font-semibold bg-sage-tint text-sage-muted hover:text-sage-ink transition';
+            ? 'tl-filter-btn px-2.5 py-1 rounded-full text-[13px] font-bold bg-forest text-white transition'
+            : 'tl-filter-btn px-2.5 py-1 rounded-full text-[13px] font-semibold bg-sage-tint text-sage-muted hover:text-sage-ink transition';
     });
     renderPublishTimelineView();
 }
 
 function renderCalendarView() {
     if (state.calSubMode === 'timeline') renderPublishTimelineView();
-    else renderCalendarMonthGrid();
+    else if (state.calSubMode === 'month') renderCalendarMonthGrid();
+    else renderPublishStatsView();
 }
 
 function renderPublishTimelineView() {
@@ -1780,16 +4272,16 @@ function renderPublishTimelineView() {
         const isToday = dateStr === todayStr;
 
         const headerTag = isToday
-            ? '<span class="px-2 py-0.5 rounded-full bg-coral text-white text-[10px] font-extrabold">今天</span>'
+            ? '<span class="px-2 py-0.5 rounded-full bg-coral text-white text-[11.5px] font-extrabold">今天</span>'
             : isFuture
-                ? '<span class="px-2 py-0.5 rounded-full bg-forest-mist text-forest text-[10px] font-extrabold">未来排期</span>'
-                : '<span class="px-2 py-0.5 rounded-full bg-sage-tint text-sage-muted text-[10px] font-bold">历史记录</span>';
+                ? '<span class="px-2 py-0.5 rounded-full bg-forest-mist text-forest text-[11.5px] font-extrabold">未来排期</span>'
+                : '<span class="px-2 py-0.5 rounded-full bg-sage-tint text-sage-muted text-[11.5px] font-bold">历史记录</span>';
 
         const itemsHtml = filteredLogs.length === 0
             ? `
-                <div class="py-2.5 px-3 rounded-xl bg-sage-tint/70 border border-dashed border-sage-border flex items-center justify-between gap-2 text-xs text-sage-muted">
+                <div class="py-2.5 px-3 rounded-xl bg-sage-tint/70 border border-dashed border-sage-border flex items-center justify-between gap-2 text-[13px] text-sage-muted">
                     <span>今天还没有安排或发布记录</span>
-                    <button onclick="openBackfillModalForDate('${todayStr}')" class="px-2.5 py-1 rounded-full bg-coral text-white text-[11px] font-bold">+ 补录/排期</button>
+                    <button onclick="openBackfillModalForDate('${todayStr}')" class="px-2.5 py-1 rounded-full bg-coral text-white text-[13px] font-bold">+ 补录/排期</button>
                 </div>
             `
             : filteredLogs.map(item => {
@@ -1800,12 +4292,12 @@ function renderPublishTimelineView() {
                 const songDisplay = formatSongWithRequestTag(item.showId, item.song);
 
                 const statusPill = isFull
-                    ? '<span class="px-2 py-0.2 rounded-full bg-emeraldok text-white text-[10px] font-extrabold shrink-0">✓ 已整曲</span>'
+                    ? '<span class="px-2 py-0.2 rounded-full bg-emeraldok text-white text-[11.5px] font-extrabold shrink-0">✓ 已整曲</span>'
                     : isClip
-                        ? '<span class="px-2 py-0.2 rounded-full bg-sky-600 text-white text-[10px] font-extrabold shrink-0">✂ 已片段</span>'
+                        ? '<span class="px-2 py-0.2 rounded-full bg-sky-600 text-white text-[11.5px] font-extrabold shrink-0">✂ 已片段</span>'
                         : isFuture
-                            ? '<span class="px-2 py-0.2 rounded-full bg-coral-soft text-coral text-[10px] font-extrabold shrink-0">计划排期</span>'
-                            : '<span class="px-2 py-0.2 rounded-full bg-amberwarm-soft text-amberwarm-dark text-[10px] font-extrabold shrink-0">待发布</span>';
+                            ? '<span class="px-2 py-0.2 rounded-full bg-coral-soft text-coral text-[11.5px] font-extrabold shrink-0">计划排期</span>'
+                            : '<span class="px-2 py-0.2 rounded-full bg-amberwarm-soft text-amberwarm-dark text-[11.5px] font-extrabold shrink-0">待发布</span>';
 
                 return `
                     <div class="px-3 py-2 rounded-xl border transition flex flex-col gap-1.5 ${
@@ -1818,14 +4310,14 @@ function renderPublishTimelineView() {
                         <div class="flex items-center justify-between gap-2">
                             <div class="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
                                 ${statusPill}
-                                <span class="text-xs sm:text-sm font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(songDisplay)}</span>
+                                <span class="text-[13px] sm:text-[15px] font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(songDisplay)}</span>
                             </div>
 
                             <div class="flex items-center gap-1 shrink-0">
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-sky-400'}">
+                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-sky-400'}">
                                     片段
                                 </button>
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'full')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-emeraldok'}">
+                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'full')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-emeraldok'}">
                                     整曲
                                 </button>
                                 <button onclick="removeScheduleTask('${dateStr}', '${item.id}')" class="p-1 rounded-full hover:bg-white text-sage-muted hover:text-coral transition">
@@ -1835,7 +4327,7 @@ function renderPublishTimelineView() {
                         </div>
 
                         ${hl ? `
-                            <div class="text-[11px] text-amberwarm-dark bg-amberwarm-soft/90 px-2 py-0.5 rounded-lg flex items-center gap-1">
+                            <div class="text-[13px] text-amberwarm-dark bg-amberwarm-soft/90 px-2 py-0.5 rounded-lg flex items-center gap-1">
                                 <i data-lucide="flame" class="w-3 h-3 shrink-0 text-coral"></i>
                                 <span class="truncate">${escapeHtml(hl)}</span>
                             </div>
@@ -1848,11 +4340,11 @@ function renderPublishTimelineView() {
             <div class="bg-white rounded-2xl p-3.5 border border-sage-border shadow-soft flex flex-col gap-2">
                 <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-sage-border/80">
                     <div class="flex items-center gap-2">
-                        <span class="font-mono text-xs sm:text-sm font-extrabold text-sage-ink">${dateStr}</span>
-                        <span class="text-[11px] font-bold text-sage-muted">${wk}</span>
+                        <span class="font-mono text-[13px] sm:text-[15px] font-extrabold text-sage-ink">${dateStr}</span>
+                        <span class="text-[13px] font-bold text-sage-muted">${wk}</span>
                         ${headerTag}
                     </div>
-                    <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2.5 py-0.5 rounded-full bg-sage-tint hover:bg-forest hover:text-white text-forest text-[11px] font-bold flex items-center gap-1 transition">
+                    <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2.5 py-0.5 rounded-full bg-sage-tint hover:bg-forest hover:text-white text-forest text-[13px] font-bold flex items-center gap-1 transition">
                         <i data-lucide="plus" class="w-3 h-3"></i>
                         <span>补充/排期</span>
                     </button>
@@ -1865,7 +4357,7 @@ function renderPublishTimelineView() {
     });
 
     document.getElementById('timeline-summary-badge').textContent = `共 ${matchedDays} 天有记录`;
-    container.innerHTML = html || `<div class="flex-1 bg-white rounded-2xl p-6 text-center text-xs text-sage-muted border border-sage-border">暂无符合筛选条件的记录</div>`;
+    container.innerHTML = html || `<div class="flex-1 bg-white rounded-2xl p-6 text-center text-[13px] text-sage-muted border border-sage-border">暂无符合筛选条件的记录</div>`;
     lucide.createIcons();
 }
 
@@ -1914,13 +4406,13 @@ function renderCalendarMonthGrid() {
         const tagsHtml = logs.slice(0, 2).map(item => {
             const st = getComboMeta(item.showId, item.song).status;
             if (st === 'full' || item.logType === 'full') {
-                return `<span class="w-full px-1 py-0.2 rounded bg-emeraldok text-white text-[9px] font-bold truncate leading-tight">整·${escapeHtml(item.song)}</span>`;
+                return `<span class="w-full px-1 py-[1px] rounded bg-emeraldok text-white text-[10.5px] font-bold truncate leading-tight">${escapeHtml(item.song)}</span>`;
             }
             if (st === 'clip' || item.logType === 'clip') {
-                return `<span class="w-full px-1 py-0.2 rounded bg-sky-600 text-white text-[9px] font-bold truncate leading-tight">片·${escapeHtml(item.song)}</span>`;
+                return `<span class="w-full px-1 py-[1px] rounded bg-sky-600 text-white text-[10.5px] font-bold truncate leading-tight">${escapeHtml(item.song)}</span>`;
             }
-            return `<span class="w-full px-1 py-0.2 rounded bg-amberwarm text-white text-[9px] font-bold truncate leading-tight">排·${escapeHtml(item.song)}</span>`;
-        }).join('') + (logs.length > 2 ? `<span class="text-[8px] font-mono font-bold text-forest leading-none">+${logs.length - 2}</span>` : '');
+            return `<span class="w-full px-1 py-[1px] rounded bg-amberwarm text-white text-[10.5px] font-bold truncate leading-tight">${escapeHtml(item.song)}</span>`;
+        }).join('') + (logs.length > 2 ? `<span class="text-[9px] font-mono font-bold text-forest leading-none">+${logs.length - 2}</span>` : '');
 
         let cellStyle = logs.length > 0
             ? 'bg-forest-mist/45 border border-forest/15'
@@ -1929,7 +4421,7 @@ function renderCalendarMonthGrid() {
 
         html += `
             <button onclick="selectCalDate('${dateStr}')" class="min-h-[58px] sm:min-h-[68px] p-1 rounded-xl ${cellStyle} flex flex-col items-center justify-start gap-0.5 transition cursor-pointer overflow-hidden">
-                <span class="text-[11px] font-mono font-extrabold ${isToday ? 'px-1.5 rounded-full bg-coral text-white' : 'text-sage-ink'}">${d}</span>
+                <span class="text-[13px] font-mono font-extrabold ${isToday ? 'px-1.5 rounded-full bg-coral text-white' : 'text-sage-ink'}">${d}</span>
                 <div class="w-full flex flex-col gap-0.5 mt-0.5 overflow-hidden">
                     ${tagsHtml}
                 </div>
@@ -1949,13 +4441,13 @@ function renderCalendarSelectedDetail() {
     const relTag = document.getElementById('cal-detail-relative-tag');
     if (dateStr === todayStr) {
         relTag.textContent = '今天';
-        relTag.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-coral text-white';
+        relTag.className = 'px-2 py-0.5 rounded-full text-[11.5px] font-bold bg-coral text-white';
     } else if (dateStr > todayStr) {
         relTag.textContent = '未来排期';
-        relTag.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-forest-mist text-forest';
+        relTag.className = 'px-2 py-0.5 rounded-full text-[11.5px] font-bold bg-forest-mist text-forest';
     } else {
         relTag.textContent = '历史日期';
-        relTag.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-sage-tint text-sage-muted';
+        relTag.className = 'px-2 py-0.5 rounded-full text-[11.5px] font-bold bg-sage-tint text-sage-muted';
     }
 
     document.getElementById('cal-detail-date-sub').textContent = logs.length
@@ -1964,7 +4456,7 @@ function renderCalendarSelectedDetail() {
 
     const container = document.getElementById('cal-detail-logs-container');
     if (logs.length === 0) {
-        container.innerHTML = `<div class="py-5 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">这一天还没有任何排期或发布记录</div>`;
+        container.innerHTML = `<div class="py-5 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">这一天还没有任何排期或发布记录</div>`;
         return;
     }
 
@@ -1979,16 +4471,16 @@ function renderCalendarSelectedDetail() {
                 isFull ? 'bg-emeraldok-soft/60 border-emeraldok/25' : isClip ? 'bg-sky-50/70 border-sky-200' : 'bg-sage-tint/70 border-sage-border'
             }">
                 <div class="min-w-0 flex-1">
-                    <p class="text-xs font-extrabold truncate ${isFull ? 'line-through text-sage-muted' : 'text-sage-ink'}">
+                    <p class="text-[13px] font-extrabold truncate ${isFull ? 'line-through text-sage-muted' : 'text-sage-ink'}">
                         ${escapeHtml(log.showTitle)} - ${escapeHtml(songDisplay)}
                     </p>
                 </div>
 
                 <div class="flex items-center gap-1 shrink-0">
-                    <button onclick="setScheduleTaskComboStatus('${dateStr}', '${log.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border'}">
+                    <button onclick="setScheduleTaskComboStatus('${dateStr}', '${log.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border'}">
                         片段
                     </button>
-                    <button onclick="setScheduleTaskComboStatus('${dateStr}', '${log.id}', 'full')" class="px-2 py-0.5 rounded-full text-[10px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border'}">
+                    <button onclick="setScheduleTaskComboStatus('${dateStr}', '${log.id}', 'full')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border'}">
                         整曲
                     </button>
                     <button onclick="removeScheduleTask('${dateStr}', '${log.id}')" class="p-1 rounded-full hover:bg-white text-sage-muted hover:text-coral transition">
@@ -2010,8 +4502,8 @@ function switchLibSubTab(subTab) {
     document.querySelectorAll('.lib-subtab-btn').forEach(btn => {
         const active = btn.dataset.subtab === subTab;
         btn.className = active
-            ? 'lib-subtab-btn py-1.5 px-1 rounded-xl text-xs font-bold bg-forest text-white transition truncate'
-            : 'lib-subtab-btn py-1.5 px-1 rounded-xl text-xs font-semibold text-sage-muted hover:text-sage-ink transition truncate';
+            ? 'lib-subtab-btn py-1.5 px-1 rounded-xl text-[13px] font-bold bg-forest text-white transition truncate'
+            : 'lib-subtab-btn py-1.5 px-1 rounded-xl text-[13px] font-semibold text-sage-muted hover:text-sage-ink transition truncate';
     });
 
     document.querySelectorAll('.lib-subview').forEach(el => el.classList.add('hidden'));
@@ -2037,8 +4529,8 @@ function renderBaseSongsList() {
     listEl.innerHTML = state.baseSongs.map((song, idx) => `
         <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-sage-tint/70 border border-sage-border">
             <div class="flex items-center gap-2 min-w-0">
-                <span class="text-xs font-mono font-bold text-sage-muted w-5">${idx + 1}.</span>
-                <span class="text-xs sm:text-sm font-bold text-sage-ink truncate">《${escapeHtml(song)}》</span>
+                <span class="text-[13px] font-mono font-bold text-sage-muted w-5">${idx + 1}.</span>
+                <span class="text-[13px] sm:text-[15px] font-bold text-sage-ink truncate">《${escapeHtml(song)}》</span>
             </div>
             <div class="flex items-center gap-1 shrink-0">
                 <button onclick="openRenameModal('base', '${escapeJs(song)}', ${idx})" class="p-1 rounded-lg hover:bg-white text-sage-muted hover:text-forest">
@@ -2093,11 +4585,11 @@ function renderShowsList() {
     listEl.innerHTML = state.shows.map((sh, idx) => `
         <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-sage-tint/70 border border-sage-border">
             <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-lg bg-forest text-white font-mono font-bold text-[10px] shrink-0">第 ${idx + 1} 场</span>
-                <span class="text-xs sm:text-sm font-bold text-sage-ink truncate">${escapeHtml(sh.title)}</span>
+                <span class="px-2 py-0.5 rounded-lg bg-forest text-white font-mono font-bold text-[11.5px] shrink-0">第 ${idx + 1} 场</span>
+                <span class="text-[13px] sm:text-[15px] font-bold text-sage-ink truncate">${escapeHtml(sh.title)}</span>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-                <button onclick="jumpToShowSetlist('${sh.id}')" class="px-2 py-0.5 rounded-lg bg-white text-forest text-[10px] font-bold border border-sage-border hover:bg-forest hover:text-white transition">
+                <button onclick="jumpToShowSetlist('${sh.id}')" class="px-2 py-0.5 rounded-lg bg-white text-forest text-[11.5px] font-bold border border-sage-border hover:bg-forest hover:text-white transition">
                     看歌单
                 </button>
                 <button onclick="moveShowItem(${idx}, -1)" ${idx === 0 ? 'disabled' : ''} class="p-1 rounded-lg hover:bg-white text-sage-muted disabled:opacity-30">
@@ -2193,10 +4685,11 @@ async function addNewRule() {
 }
 
 function renderRulesList() {
+    renderCustomAliasChips();
     document.getElementById('lib-rules-count').textContent = state.rules.length;
     const listEl = document.getElementById('lib-rules-list');
     if (!state.rules.length) {
-        listEl.innerHTML = `<div class="py-4 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">暂无批量换歌规则</div>`;
+        listEl.innerHTML = `<div class="py-4 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">暂无批量换歌规则</div>`;
         return;
     }
     listEl.innerHTML = state.rules.map((r, idx) => {
@@ -2210,8 +4703,8 @@ function renderRulesList() {
         return `
             <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sage-tint/80 border border-sage-border">
                 <div class="min-w-0">
-                    <span class="inline-block px-2 py-0.2 rounded-full bg-forest text-white font-mono text-[10px] font-bold mr-1">${rangeText}</span>
-                    <span class="text-xs text-sage-ink">${desc}</span>
+                    <span class="inline-block px-2 py-0.2 rounded-full bg-forest text-white font-mono text-[11.5px] font-bold mr-1">${rangeText}</span>
+                    <span class="text-[13px] text-sage-ink">${desc}</span>
                 </div>
                 <button onclick="deleteRuleItem(${idx})" class="p-1.5 rounded-full hover:bg-white text-sage-muted hover:text-coral shrink-0">
                     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
@@ -2250,26 +4743,26 @@ function renderExcludedLibraryList() {
     );
 
     if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="py-5 text-center text-xs text-sage-muted bg-sage-tint/60 rounded-xl">当前没有已排除或 2 天暂缓中的组合</div>`;
+        listEl.innerHTML = `<div class="py-5 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">当前没有已排除或 2 天暂缓中的组合</div>`;
         return;
     }
 
     listEl.innerHTML = filtered.map(it => {
         let tagHtml = '';
-        if (it.status === 'full') tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-emeraldok-soft text-emeraldok text-[10px] font-bold">已发整曲</span>';
-        else if (it.status === 'insufficient') tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold">素材不足</span>';
-        else if (it.isSnoozed) tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-amberwarm-soft text-amberwarm-dark text-[10px] font-bold">2天暂缓中</span>';
+        if (it.status === 'full') tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-emeraldok-soft text-emeraldok text-[11.5px] font-bold">已发整曲</span>';
+        else if (it.status === 'insufficient') tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-rose-100 text-rose-700 text-[11.5px] font-bold">素材不足</span>';
+        else if (it.isSnoozed) tagHtml = '<span class="px-1.5 py-0.2 rounded-full bg-amberwarm-soft text-amberwarm-dark text-[11.5px] font-bold">2天暂缓中</span>';
 
         return `
             <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-sage-tint/70 border border-sage-border">
                 <div class="min-w-0">
                     <div class="flex items-center gap-1.5">
-                        <span class="text-xs font-extrabold text-sage-ink truncate">《${escapeHtml(it.song)}》</span>
+                        <span class="text-[13px] font-extrabold text-sage-ink truncate">《${escapeHtml(it.song)}》</span>
                         ${tagHtml}
                     </div>
-                    <p class="text-[10px] text-sage-muted truncate mt-0.5">${escapeHtml(it.showTitle)}</p>
+                    <p class="text-[11.5px] text-sage-muted truncate mt-0.5">${escapeHtml(it.showTitle)}</p>
                 </div>
-                <button onclick="restoreComboToPool('${escapeJs(it.showId)}', '${escapeJs(it.song)}')" class="px-2.5 py-1 rounded-full bg-white hover:bg-coral hover:text-white text-forest text-[11px] font-bold border border-sage-border shrink-0 transition">
+                <button onclick="restoreComboToPool('${escapeJs(it.showId)}', '${escapeJs(it.song)}')" class="px-2.5 py-1 rounded-full bg-white hover:bg-coral hover:text-white text-forest text-[13px] font-bold border border-sage-border shrink-0 transition">
                     放回池子
                 </button>
             </div>
@@ -2287,3 +4780,885 @@ async function restoreComboToPool(showId, song) {
 }
 
 window.addEventListener('DOMContentLoaded', initApp);
+// =====================================================================
+// 三类亮点整理：方案1改良弹窗选歌 + 错别字自动学习入库 + 待认领默认归入亮点日记
+// =====================================================================
+let parsedHighlightDrafts = [];
+let activeDraftPickerIndex = -1;
+let songPickerModalMode = 'draft'; // 'draft' | 'single'
+
+function previewSmartVoiceMatch(explicitClick = false) {
+    const showId = state.selectedNotesShowId;
+    const inputEl = document.getElementById('voice-smart-raw-input');
+    const boxEl = document.getElementById('voice-match-confirm-box');
+    if (!inputEl || !boxEl) return;
+
+    const raw = (inputEl.value || '').trim();
+    if (!raw) {
+        boxEl.classList.add('hidden');
+        parsedHighlightDrafts = [];
+        if (explicitClick) showToast('请先输入或语音转入内容', 'warning');
+        return;
+    }
+
+    const songs = getEffectiveSetlistForShow(showId);
+    const items = parseMultiSongHighlights(raw, songs).map((it, idx) => ({
+        uid: `draft_${idx}_${Date.now().toString(36)}`,
+        matchedSong: it.matchedSong || '',
+        isMatched: Boolean(it.matchedSong),
+        userCorrected: false,
+        extractedNote: it.extractedNote,
+        matchReason: it.matchReason,
+        rawLine: it.rawLine
+    }));
+
+    parsedHighlightDrafts = items;
+    renderMultiDraftConfirmBox(showId, songs);
+}
+
+function renderMultiDraftConfirmBox(showId, songs) {
+    const boxEl = document.getElementById('voice-match-confirm-box');
+    if (!boxEl) return;
+
+    if (!parsedHighlightDrafts.length) {
+        boxEl.classList.add('hidden');
+        return;
+    }
+
+    const matchedCount = parsedHighlightDrafts.filter(d => d.isMatched).length;
+    const unmatchedCount = parsedHighlightDrafts.length - matchedCount;
+    boxEl.classList.remove('hidden');
+    boxEl.className = 'rounded-xl p-3 border transition flex flex-col gap-2.5 bg-forest-mist/70 border-forest/30';
+
+    const rowsHtml = parsedHighlightDrafts.map((d, idx) => {
+        if (!d.isMatched) {
+            const guesses = getHighConfidenceSongGuesses(d.rawLine, songs);
+            const suspectSong = guesses[0] || '';
+            const suspectHtml = suspectSong
+                ? `<button type="button" onclick="activeDraftPickerIndex=${idx}; confirmDraftSongFromPicker('${escapeJs(suspectSong)}');" class="match-suspect-pill px-2.5 py-1 rounded-lg text-[12px]" title="点击按疑似曲目确认">疑似：${escapeHtml(suspectSong)}</button>`
+                : `<span class="match-suspect-pill px-2.5 py-1 rounded-lg text-[12px]">暂无疑似</span>`;
+
+            return `
+                <div class="p-2.5 rounded-xl bg-white border border-sage-border/90 flex flex-col gap-1.5">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <div class="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                            <span class="px-2 py-0.5 rounded-full bg-[#ECEFED] text-[#5A6B62] text-[11px] font-bold shrink-0">未认领歌名</span>
+                            ${suspectHtml}
+                            <button type="button" onclick="openDraftSongPickerModal(${idx})" class="px-2.5 py-1 rounded-lg bg-forest hover:bg-forest-light text-white text-[12px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer">
+                                <i data-lucide="search" class="w-3 h-3"></i>
+                                <span>选歌</span>
+                            </button>
+                        </div>
+                        <div class="flex items-center gap-1 shrink-0">
+                            <button type="button" onclick="sendSingleUnmatchedToCasual(${idx})" class="px-2.5 py-1 rounded-lg bg-amberwarm text-white text-[12px] font-extrabold transition cursor-pointer">
+                                原话进随笔
+                            </button>
+                            <button type="button" onclick="removeDraftItem(${idx})" title="丢弃" class="p-1 text-sage-muted hover:text-coral">
+                                <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <input type="text" value="${escapeHtml(d.rawLine)}" oninput="parsedHighlightDrafts[${idx}].rawLine = this.value; parsedHighlightDrafts[${idx}].extractedNote = this.value;" class="notes-unified-input w-full bg-white border border-amberwarm/30 rounded-lg px-2.5 py-1 focus:outline-none">
+                </div>
+            `;
+        }
+
+        const songLabel = formatSongWithRequestTag(showId, d.matchedSong);
+        return `
+            <div class="p-2.5 rounded-xl bg-white border border-sage-border flex flex-col gap-1.5">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                    <div class="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                        <span class="px-2 py-0.5 rounded-full bg-forest text-white text-[11px] font-extrabold shrink-0">命中 · ${escapeHtml(d.matchReason || '已选定')}</span>
+                        <span class="match-hit-pill px-2.5 py-1 rounded-lg text-[12.5px] truncate">
+                            ${escapeHtml(songLabel)}
+                        </span>
+                        <button type="button" onclick="openDraftSongPickerModal(${idx})" class="px-2.5 py-1 rounded-lg bg-forest hover:bg-forest-light text-white text-[12px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer">
+                            <i data-lucide="search" class="w-3 h-3"></i>
+                            <span>选歌</span>
+                        </button>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                        <button type="button" onclick="saveSingleDraftItem(${idx})" class="px-2.5 py-1 rounded-lg bg-coral hover:bg-coral-hover text-white text-[12px] font-extrabold transition cursor-pointer">
+                            存本条
+                        </button>
+                        <button type="button" onclick="sendSingleUnmatchedToCasual(${idx})" title="作为未认领原话放进随笔" class="px-2.5 py-1 rounded-lg bg-amberwarm-soft text-amberwarm-dark text-[12px] font-bold transition cursor-pointer">
+                            进随笔
+                        </button>
+                        <button type="button" onclick="removeDraftItem(${idx})" title="丢弃此条" class="p-1 text-sage-muted hover:text-coral">
+                            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                </div>
+                <input type="text" id="draft-note-input-${idx}" value="${escapeHtml(d.extractedNote)}" oninput="parsedHighlightDrafts[${idx}].extractedNote = this.value" class="notes-unified-input w-full bg-sage-tint/70 border border-sage-border/80 rounded-lg px-2.5 py-1 focus:outline-none focus:bg-white focus:border-forest">
+            </div>
+        `;
+    }).join('');
+
+    boxEl.innerHTML = `
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="text-[12.5px] font-extrabold text-forest">
+                共拆出 <strong>${parsedHighlightDrafts.length}</strong> 条（已匹配 ${matchedCount} 首${unmatchedCount > 0 ? ` · <span class="text-amberwarm-dark">未认领 ${unmatchedCount} 条</span>` : ''}）
+            </span>
+            <div class="flex items-center gap-1.5 flex-wrap">
+                <button type="button" onclick="saveAllMatchedDrafts()" class="px-3.5 py-1.5 rounded-lg bg-coral hover:bg-coral-hover text-white text-[12.5px] font-extrabold shadow-2xs transition cursor-pointer">
+                    一键处理全部（匹配存歌 · 未认领进随笔）
+                </button>
+                <button type="button" onclick="clearVoiceMatchDraft()" class="px-2.5 py-1.5 rounded-lg bg-white text-sage-muted hover:text-sage-ink border border-sage-border text-[12px] font-bold">
+                    收起
+                </button>
+            </div>
+        </div>
+        <div class="flex flex-col gap-1.5">${rowsHtml}</div>
+    `;
+
+    lucide.createIcons();
+}
+
+function appendRawTextToCasualJotting(showId, rawSnippet) {
+    const clean = String(rawSnippet || '').trim();
+    if (!clean) return;
+    const prev = (state.showCasualNotes[showId] || '').trim();
+    const next = prev ? `${prev}；${clean}` : clean;
+    state.showCasualNotes[showId] = next;
+
+    if (state.selectedNotesShowId === showId) {
+        const ta = document.getElementById('notes-casual-jotting-textarea');
+        if (ta) ta.value = next;
+    }
+    if (state.selectedSetlistShowId === showId) {
+        const cta = document.getElementById('setlist-casual-textarea');
+        if (cta) cta.value = next;
+    }
+}
+
+async function sendSingleUnmatchedToCasual(idx) {
+    const draft = parsedHighlightDrafts[idx];
+    if (!draft) return;
+    const showId = state.selectedNotesShowId;
+    const originalText = (draft.rawLine || draft.extractedNote || '').trim();
+    if (originalText) {
+        appendRawTextToCasualJotting(showId, originalText);
+    }
+
+    parsedHighlightDrafts.splice(idx, 1);
+    cleanupVoiceInputIfEmpty(showId, draft.rawLine);
+    await saveState();
+    showToast('已将原话直接复制到「散场随笔」', 'success');
+}
+
+async function sendUnmatchedDraftsToCasualJotting() {
+    const showId = state.selectedNotesShowId;
+    const inp = document.getElementById('voice-smart-raw-input');
+    if (parsedHighlightDrafts.length === 0 && inp && inp.value.trim()) {
+        previewSmartVoiceMatch(false);
+    }
+
+    const unmatched = parsedHighlightDrafts.filter(d => !d.isMatched);
+    if (unmatched.length === 0) {
+        showToast('当前没有未匹配到歌名的原话', 'info');
+        return;
+    }
+
+    unmatched.forEach(d => {
+        appendRawTextToCasualJotting(showId, d.rawLine || d.extractedNote);
+    });
+    parsedHighlightDrafts = parsedHighlightDrafts.filter(d => d.isMatched);
+
+    if (parsedHighlightDrafts.length === 0) {
+        if (inp) { inp.value = ''; inp.style.height = '76px'; }
+        const boxEl = document.getElementById('voice-match-confirm-box');
+        if (boxEl) boxEl.classList.add('hidden');
+    } else {
+        if (inp) {
+            const matchedLines = parsedHighlightDrafts.map(d => d.rawLine).join('\n');
+            inp.value = matchedLines;
+            autoResizeVoiceTextarea(inp);
+        }
+        renderMultiDraftConfirmBox(showId, getEffectiveSetlistForShow(showId));
+    }
+
+    await saveState();
+    showToast(`已将 ${unmatched.length} 条未认领原话复制到「散场随笔」`, 'success');
+}
+
+function cleanupVoiceInputIfEmpty(showId, removedRawLine) {
+    const inp = document.getElementById('voice-smart-raw-input');
+    if (parsedHighlightDrafts.length === 0) {
+        if (inp) {
+            inp.value = '';
+            inp.style.height = '76px';
+        }
+        const boxEl = document.getElementById('voice-match-confirm-box');
+        if (boxEl) boxEl.classList.add('hidden');
+    } else {
+        if (inp && removedRawLine) {
+            const remainLines = inp.value.split(/\r?\n/).filter(l => l.trim() !== removedRawLine.trim());
+            inp.value = remainLines.join('\n');
+            autoResizeVoiceTextarea(inp);
+        }
+        renderMultiDraftConfirmBox(showId, getEffectiveSetlistForShow(showId));
+    }
+}
+
+// =====================================================================
+// 弹窗选歌 + 标题下方直接输入框（输亮点后点歌名一步完成）
+// =====================================================================
+function openDraftSongPickerModal(idx) {
+    const draft = parsedHighlightDrafts[idx];
+    if (!draft) return;
+    songPickerModalMode = 'draft';
+    activeDraftPickerIndex = idx;
+
+    const showId = state.selectedNotesShowId;
+    const songs = getEffectiveSetlistForShow(showId);
+    const guesses = getHighConfidenceSongGuesses(draft.rawLine, songs);
+    renderSongPickerModalContent(guesses, draft.extractedNote || '');
+}
+
+function openSingleSongPickerModal() {
+    songPickerModalMode = 'single';
+    activeDraftPickerIndex = -1;
+
+    const showId = state.selectedNotesShowId;
+    const songs = getEffectiveSetlistForShow(showId);
+    const guesses = getHighConfidenceSongGuesses('', songs);
+    renderSongPickerModalContent(guesses, '');
+}
+
+function renderSongPickerModalContent(guesses, initialNote = '') {
+    const pillsContainer = document.getElementById('draft-picker-guess-pills');
+    if (pillsContainer) {
+        pillsContainer.innerHTML = guesses.map(g => `
+            <button type="button" onclick="confirmDraftSongFromPicker('${escapeJs(g)}')" class="px-3 py-1 rounded-full bg-forest-mist hover:bg-forest text-forest hover:text-white border border-forest/25 text-[12.5px] font-extrabold transition cursor-pointer">
+                《${escapeHtml(g)}》
+            </button>
+        `).join('');
+    }
+
+    const directInp = document.getElementById('draft-picker-direct-note-input');
+    if (directInp) directInp.value = initialNote || '';
+
+    const searchInp = document.getElementById('draft-picker-search-input');
+    if (searchInp) searchInp.value = '';
+
+    renderDraftPickerFilteredList();
+    document.getElementById('draft-song-picker-modal').classList.remove('hidden');
+    lucide.createIcons();
+    setTimeout(() => { if (directInp) directInp.focus(); }, 40);
+}
+
+function handlePickerDirectInput() {
+    const directVal = (document.getElementById('draft-picker-direct-note-input')?.value || '').trim();
+    const searchInp = document.getElementById('draft-picker-search-input');
+    if (searchInp && !searchInp.value.trim()) {
+        const showId = state.selectedNotesShowId;
+        const songs = getEffectiveSetlistForShow(showId);
+        const guesses = getHighConfidenceSongGuesses(directVal, songs);
+        const pillsContainer = document.getElementById('draft-picker-guess-pills');
+        if (pillsContainer) {
+            pillsContainer.innerHTML = guesses.map(g => `
+                <button type="button" onclick="confirmDraftSongFromPicker('${escapeJs(g)}')" class="px-3 py-1 rounded-full bg-forest-mist hover:bg-forest text-forest hover:text-white border border-forest/25 text-[12.5px] font-extrabold transition cursor-pointer">
+                    《${escapeHtml(g)}》
+                </button>
+            `).join('');
+        }
+    }
+}
+
+function closeDraftSongPickerModal() {
+    document.getElementById('draft-song-picker-modal').classList.add('hidden');
+    activeDraftPickerIndex = -1;
+}
+
+function renderDraftPickerFilteredList() {
+    const showId = state.selectedNotesShowId;
+    const songs = getEffectiveSetlistForShow(showId);
+    const kw = (document.getElementById('draft-picker-search-input')?.value || '').trim().toLowerCase();
+    const listEl = document.getElementById('draft-picker-results-list');
+    if (!listEl) return;
+
+    const aliasMatchedSongs = new Set();
+    if (kw) {
+        const mergedAliases = getMergedSongAliases();
+        Object.entries(mergedAliases).forEach(([alias, canonical]) => {
+            if (alias.toLowerCase().includes(kw)) {
+                const found = songs.find(s => s === canonical || normalizeSongForMatch(s).includes(normalizeSongForMatch(canonical)));
+                if (found) aliasMatchedSongs.add(found);
+            }
+        });
+    }
+
+    const matched = kw
+        ? songs.filter(s =>
+            aliasMatchedSongs.has(s) ||
+            s.toLowerCase().includes(kw) ||
+            formatSongWithRequestTag(showId, s).toLowerCase().includes(kw)
+        )
+        : songs;
+
+    if (matched.length === 0) {
+        listEl.innerHTML = `<div class="py-4 text-center text-[12.5px] text-sage-muted">没有包含「${escapeHtml(kw)}」的歌名</div>`;
+        return;
+    }
+
+    listEl.innerHTML = matched.map(s => `
+        <button type="button" onclick="confirmDraftSongFromPicker('${escapeJs(s)}')" class="w-full px-3.5 py-2 text-left bg-white hover:bg-forest-mist text-sage-ink hover:text-forest text-[13px] font-extrabold flex items-center justify-between transition cursor-pointer">
+            <span>${escapeHtml(formatSongWithRequestTag(showId, s))}</span>
+            <span class="text-[11px] text-sage-muted font-semibold">${aliasMatchedSongs.has(s) ? '映射匹配' : (kw ? '匹配' : '本场曲目')}</span>
+        </button>
+    `).join('');
+}
+
+function pickFirstFilteredDraftSong() {
+    const showId = state.selectedNotesShowId;
+    const songs = getEffectiveSetlistForShow(showId);
+    const kw = (document.getElementById('draft-picker-search-input')?.value || '').trim().toLowerCase();
+    const matched = kw ? songs.filter(s => s.toLowerCase().includes(kw)) : songs;
+    if (matched.length > 0) {
+        confirmDraftSongFromPicker(matched[0]);
+    }
+}
+
+async function confirmDraftSongFromPicker(selectedSong) {
+    const mode = songPickerModalMode;
+    const idx = activeDraftPickerIndex;
+    const directNote = (document.getElementById('draft-picker-direct-note-input')?.value || '').trim();
+    const isPri = Boolean(document.getElementById('draft-picker-priority-check')?.checked);
+    closeDraftSongPickerModal();
+
+    if (mode === 'single') {
+        const showId = state.selectedNotesShowId;
+        state.selectedNotesSong = selectedSong;
+        if (directNote) {
+            const prevMeta = getComboMeta(showId, selectedSong);
+            const merged = prevMeta.highlight && !prevMeta.highlight.includes(directNote)
+                ? `${prevMeta.highlight}；${directNote}`
+                : directNote;
+            updateComboMeta(showId, selectedSong, { highlight: merged, isPriority: isPri || prevMeta.isPriority });
+            await saveState();
+            renderNotesSavedHighlightsList();
+            updateDrawMetrics();
+            showToast(`已记录《${selectedSong}》：${directNote}`, 'success');
+        } else {
+            loadSelectedNotesSongEditor();
+            expandSingleSongEditor();
+        }
+        return;
+    }
+
+    if (idx < 0 || !parsedHighlightDrafts[idx]) return;
+
+    const draft = parsedHighlightDrafts[idx];
+    const showId = state.selectedNotesShowId;
+    const songs = getEffectiveSetlistForShow(showId);
+
+    const wrongToken = extractWrongTriggerToken(draft.rawLine, selectedSong);
+    let learnedMsg = '';
+
+    if (wrongToken && wrongToken.length >= 1) {
+        if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
+            state.customSongAliases = {};
+        }
+        if (state.customSongAliases[wrongToken] !== selectedSong) {
+            state.customSongAliases[wrongToken] = selectedSong;
+            if (Array.isArray(state.disabledBuiltinAliases)) {
+                state.disabledBuiltinAliases = state.disabledBuiltinAliases.filter(k => k !== wrongToken);
+            }
+            learnedMsg = `（已自动记住错字「${wrongToken}」→《${selectedSong}》）`;
+            await saveState();
+            renderCustomAliasChips();
+        }
+    }
+
+    const reParsed = parseMultiSongHighlights(draft.rawLine, songs);
+    const matchedHit = reParsed.find(x => x.matchedSong === selectedSong);
+
+    draft.matchedSong = selectedSong;
+    draft.isMatched = true;
+    draft.userCorrected = true;
+    draft.matchReason = wrongToken ? `已记住「${wrongToken}」` : '手动选定';
+    if (directNote) {
+        draft.extractedNote = directNote;
+    } else if (matchedHit && matchedHit.extractedNote) {
+        draft.extractedNote = matchedHit.extractedNote;
+    }
+
+    renderMultiDraftConfirmBox(showId, songs);
+    if (learnedMsg) {
+        showToast(`已选定《${selectedSong}》${learnedMsg}`, 'success');
+    }
+}
+
+function removeDraftItem(idx) {
+    const removed = parsedHighlightDrafts.splice(idx, 1)[0];
+    const showId = state.selectedNotesShowId;
+    cleanupVoiceInputIfEmpty(showId, removed ? removed.rawLine : '');
+}
+
+function applyDraftToStateObject(showId, draft) {
+    const song = draft.matchedSong;
+    if (!song) return;
+    const note = (draft.extractedNote || '').trim();
+    const prevMeta = getComboMeta(showId, song);
+    const merged = prevMeta.highlight && note && !prevMeta.highlight.includes(note)
+        ? `${prevMeta.highlight}；${note}`
+        : (note || prevMeta.highlight);
+    updateComboMeta(showId, song, { highlight: merged, isPriority: true });
+}
+
+async function saveSingleDraftItem(idx) {
+    const draft = parsedHighlightDrafts[idx];
+    if (!draft) return;
+    const showId = state.selectedNotesShowId;
+    applyDraftToStateObject(showId, draft);
+    const savedSong = draft.matchedSong;
+    parsedHighlightDrafts.splice(idx, 1);
+
+    cleanupVoiceInputIfEmpty(showId, draft.rawLine);
+    await saveState();
+    renderNotesSavedHighlightsList();
+    renderSingleSongAliasChips();
+    updateDrawMetrics();
+    showToast(`已保存《${savedSong}》亮点`, 'success');
+}
+
+async function saveAllMatchedDrafts() {
+    if (!parsedHighlightDrafts.length) return;
+    const showId = state.selectedNotesShowId;
+    let savedSongsCount = 0;
+    let casualCount = 0;
+
+    parsedHighlightDrafts.forEach(d => {
+        if (d.isMatched && d.matchedSong) {
+            applyDraftToStateObject(showId, d);
+            savedSongsCount++;
+        } else {
+            appendRawTextToCasualJotting(showId, d.rawLine || d.extractedNote);
+            casualCount++;
+        }
+    });
+
+    parsedHighlightDrafts = [];
+    const ta = document.getElementById('voice-smart-raw-input');
+    if (ta) {
+        ta.value = '';
+        ta.style.height = '76px';
+    }
+    const boxEl = document.getElementById('voice-match-confirm-box');
+    if (boxEl) boxEl.classList.add('hidden');
+
+    await saveState();
+    renderNotesSavedHighlightsList();
+    updateDrawMetrics();
+    showToast(`已完成：${savedSongsCount} 首写入亮点，${casualCount} 条原话进随笔`, 'success');
+}
+
+function clearVoiceMatchDraft() {
+    parsedHighlightDrafts = [];
+    const boxEl = document.getElementById('voice-match-confirm-box');
+    if (boxEl) boxEl.classList.add('hidden');
+}
+
+function renderPendingUnclaimedList() {}
+async function flushPendingHighlightsToDiary() {}
+
+// =====================================================================
+// 自适应高度与单曲 / 特殊词映射管理（歌名-词1 词2）
+// =====================================================================
+function autoResizeVoiceTextarea(el) {
+    if (!el) return;
+    el.style.height = 'auto';
+    const capped = Math.min(el.scrollHeight, 260);
+    el.style.height = Math.max(76, capped) + 'px';
+}
+
+function handleVoiceHighlightTextareaInput() {
+    const el = document.getElementById('voice-smart-raw-input');
+    autoResizeVoiceTextarea(el);
+    previewSmartVoiceMatch();
+}
+
+function getAliasesGroupedBySong() {
+    const merged = getMergedSongAliases();
+    const groups = {};
+    Object.entries(merged).forEach(([trig, song]) => {
+        if (!groups[song]) groups[song] = [];
+        if (!groups[song].includes(trig)) groups[song].push(trig);
+    });
+    return groups;
+}
+
+function renderSingleSongAliasChips() {
+    const container = document.getElementById('single-song-alias-chips');
+    const song = state.selectedNotesSong;
+    if (!container || !song) return;
+
+    const groups = getAliasesGroupedBySong();
+    const words = groups[song] || [];
+    if (words.length === 0) {
+        container.innerHTML = `<span class="text-[11.5px] text-sage-muted">当前《${escapeHtml(song)}》暂无绑定常用字/错别字</span>`;
+        return;
+    }
+
+    const wordsHtml = words.map(w => `
+        <span class="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-white border border-forest/20 text-forest text-[12px] font-bold">
+            <span>${escapeHtml(w)}</span>
+            <button type="button" onclick="deleteSongAliasMapping('${escapeJs(w)}')" title="删除「${escapeHtml(w)}」" class="text-sage-muted hover:text-coral ml-0.5 font-extrabold cursor-pointer">×</button>
+        </span>
+    `).join(' ');
+
+    container.innerHTML = `
+        <span class="text-[12px] font-extrabold text-forest">${escapeHtml(song)}-</span>
+        ${wordsHtml}
+    `;
+}
+
+async function addAliasForSelectedNotesSong() {
+    const song = state.selectedNotesSong;
+    const inp = document.getElementById('single-song-alias-input');
+    if (!song || !inp) return;
+
+    const raw = (inp.value || '').trim();
+    if (!raw) {
+        showToast('请输入要绑定的常用字或错别字', 'warning');
+        return;
+    }
+
+    const tokens = raw.split(/[\s,，、;；]+/).map(t => t.replace(/^[《<【「]+|[》>】」]+$/g, '').trim()).filter(Boolean);
+    if (!tokens.length) return;
+
+    if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
+        state.customSongAliases = {};
+    }
+    tokens.forEach(t => {
+        state.customSongAliases[t] = song;
+        if (Array.isArray(state.disabledBuiltinAliases)) {
+            state.disabledBuiltinAliases = state.disabledBuiltinAliases.filter(k => k !== t);
+        }
+    });
+
+    inp.value = '';
+    await saveState();
+    renderSingleSongAliasChips();
+    renderCustomAliasChips();
+    showToast(`已为《${song}》绑定：${tokens.join(' ')}`, 'success');
+}
+
+async function addCustomSongAliasMapping() {
+    const trigEl = document.getElementById('alias-trigger-input');
+    const songEl = document.getElementById('alias-target-song-input');
+    if (!trigEl || !songEl) return;
+
+    const rawTrig = (trigEl.value || '').trim();
+    const targetSong = (songEl.value || '').trim().replace(/^[《<【「]+|[》>】」]+$/g, '');
+    if (!rawTrig || !targetSong) {
+        showToast('请同时填写常用字/错别字和归属歌名', 'warning');
+        return;
+    }
+
+    const tokens = rawTrig.split(/[\s,，、;；]+/).map(t => t.replace(/^[《<【「]+|[》>】」]+$/g, '').trim()).filter(Boolean);
+    if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
+        state.customSongAliases = {};
+    }
+    tokens.forEach(t => {
+        state.customSongAliases[t] = targetSong;
+        if (Array.isArray(state.disabledBuiltinAliases)) {
+            state.disabledBuiltinAliases = state.disabledBuiltinAliases.filter(k => k !== t);
+        }
+    });
+    trigEl.value = '';
+    songEl.value = '';
+
+    await saveState();
+    renderSingleSongAliasChips();
+    renderCustomAliasChips();
+    showToast(`已添加：${targetSong}-${tokens.join(' ')}`, 'success');
+}
+
+async function deleteSongAliasMapping(trigger) {
+    let removed = false;
+    if (state.customSongAliases && state.customSongAliases[trigger]) {
+        delete state.customSongAliases[trigger];
+        removed = true;
+    }
+    if (SONG_ALIAS_DICTIONARY[trigger]) {
+        if (!Array.isArray(state.disabledBuiltinAliases)) state.disabledBuiltinAliases = [];
+        if (!state.disabledBuiltinAliases.includes(trigger)) {
+            state.disabledBuiltinAliases.push(trigger);
+        }
+        removed = true;
+    }
+    if (!removed) return;
+    await saveState();
+    renderSingleSongAliasChips();
+    renderCustomAliasChips();
+    showToast(`已删除映射词「${trigger}」`, 'info');
+}
+
+function renderCustomAliasChips() {
+    const container = document.getElementById('custom-alias-list');
+    if (!container) return;
+
+    const knownSongs = new Set(state.baseSongs || []);
+    (state.shows || []).forEach(sh => {
+        getEffectiveSetlistForShow(sh.id).forEach(s => knownSongs.add(s));
+    });
+
+    const groups = getAliasesGroupedBySong();
+    const specialEntries = Object.entries(groups).filter(([song]) => !knownSongs.has(song));
+
+    if (specialEntries.length === 0) {
+        container.innerHTML = `<span class="text-[12px] text-sage-muted">当前所有映射均已归属到对应歌曲（可在「当日记录 → 单曲亮点」卡片中查看与管理）</span>`;
+        return;
+    }
+
+    container.innerHTML = specialEntries.map(([song, words]) => {
+        const wordsHtml = words.map(w => `
+            <span class="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-white border border-sage-border text-sage-ink text-[12px] font-bold">
+                <span>${escapeHtml(w)}</span>
+                <button type="button" onclick="deleteSongAliasMapping('${escapeJs(w)}')" title="删除「${escapeHtml(w)}」" class="text-sage-muted hover:text-coral ml-0.5 font-extrabold cursor-pointer">×</button>
+            </span>
+        `).join(' ');
+
+        return `
+            <div class="inline-flex items-center flex-wrap gap-1.5 px-2.5 py-1.5 rounded-xl bg-forest-mist/75 border border-forest/20 text-[12.5px]">
+                <span class="font-extrabold text-forest">${escapeHtml(song)}-</span>
+                ${wordsHtml}
+            </div>
+        `;
+    }).join('');
+}
+// =====================================================================
+// 发布统计模块：片段(clip)与完整(full)分开统计 · 六档时间窗 · 三视图标签切换
+// =====================================================================
+let statsDimension = 'clip'; // 'clip' | 'full'
+let statsViewStyle = 'rank'; // 'rank' | 'bars' | 'buckets'
+let statsWindowKey = 'all';  // '7d' | '14d' | '1m' | '3m' | '1y' | 'all'
+
+const STATS_WINDOW_TEXT = {
+    '7d': '近7天',
+    '14d': '近14天',
+    '1m': '近1个月',
+    '3m': '3个月',
+    '1y': '一年',
+    'all': '全部'
+};
+
+function getStatsCutoffDateStr(winKey) {
+    const today = getTodayStr();
+    if (winKey === 'all') return '';
+    if (winKey === '7d') return addDaysToDateStr(today, -6);
+    if (winKey === '14d') return addDaysToDateStr(today, -13);
+    if (winKey === '1m') return addDaysToDateStr(today, -29);
+    if (winKey === '3m') return addDaysToDateStr(today, -89);
+    if (winKey === '1y') return addDaysToDateStr(today, -364);
+    return addDaysToDateStr(today, -13);
+}
+
+function setStatsDimension(dim) {
+    statsDimension = dim === 'full' ? 'full' : 'clip';
+    document.querySelectorAll('.stats-dim-btn').forEach(btn => {
+        const active = btn.dataset.statsdim === statsDimension;
+        if (active) {
+            btn.className = statsDimension === 'full'
+                ? 'stats-dim-btn px-3 py-1 rounded-lg text-[12px] font-extrabold bg-emeraldok text-white transition cursor-pointer'
+                : 'stats-dim-btn px-3 py-1 rounded-lg text-[12px] font-extrabold bg-sky-600 text-white transition cursor-pointer';
+        } else {
+            btn.className = 'stats-dim-btn px-3 py-1 rounded-lg text-[12px] font-bold text-sage-muted hover:text-sage-ink transition cursor-pointer';
+        }
+    });
+    renderPublishStatsView();
+}
+
+function setStatsViewStyle(styleKey) {
+    statsViewStyle = ['rank', 'bars', 'buckets'].includes(styleKey) ? styleKey : 'rank';
+    document.querySelectorAll('.stats-view-tab').forEach(btn => {
+        const active = btn.dataset.statsview === statsViewStyle;
+        btn.className = active
+            ? 'stats-view-tab px-2.5 py-1 rounded-lg text-[12px] font-extrabold bg-forest text-white transition cursor-pointer'
+            : 'stats-view-tab px-2.5 py-1 rounded-lg text-[12px] font-bold text-sage-muted hover:text-sage-ink transition cursor-pointer';
+    });
+    renderPublishStatsView();
+}
+
+function setStatsWindow(winKey) {
+    statsWindowKey = STATS_WINDOW_TEXT[winKey] ? winKey : '14d';
+    document.querySelectorAll('.stats-win-btn').forEach(btn => {
+        const active = btn.dataset.statswin === statsWindowKey;
+        btn.className = active
+            ? 'stats-win-btn px-2.5 py-0.5 rounded-full text-[11.5px] font-extrabold bg-forest-mist text-forest border border-forest/25 transition cursor-pointer'
+            : 'stats-win-btn px-2.5 py-0.5 rounded-full text-[11.5px] font-bold bg-sage-tint text-sage-muted hover:text-sage-ink transition cursor-pointer';
+    });
+    renderPublishStatsView();
+}
+
+function computeSeparatedSongStats(dim, winKey) {
+    const cutoff = getStatsCutoffDateStr(winKey);
+    const allSongsSet = new Set(state.baseSongs || []);
+    (state.shows || []).forEach(sh => {
+        getEffectiveSetlistForShow(sh.id).forEach(s => allSongsSet.add(s));
+    });
+    Object.keys(state.comboMeta || {}).forEach(k => {
+        const parsed = parseComboKey(k);
+        if (parsed.song) allSongsSet.add(parsed.song);
+    });
+
+    const statsMap = new Map();
+    allSongsSet.forEach(song => {
+        statsMap.set(song, { song, count: 0, lastDate: '' });
+    });
+
+    const countedComboKeys = new Set();
+
+    Object.keys(state.schedules || {}).forEach(dateStr => {
+        if (cutoff && dateStr < cutoff) return;
+        const list = state.schedules[dateStr] || [];
+        list.forEach(item => {
+            if (!item || !item.song) return;
+            const meta = getComboMeta(item.showId, item.song);
+            const effectiveType = meta.status || item.logType || '';
+            if (effectiveType !== dim) return;
+
+            countedComboKeys.add(makeComboKey(item.showId, item.song));
+            if (!statsMap.has(item.song)) {
+                statsMap.set(item.song, { song: item.song, count: 0, lastDate: '' });
+            }
+            const entry = statsMap.get(item.song);
+            entry.count += 1;
+            if (!entry.lastDate || dateStr > entry.lastDate) {
+                entry.lastDate = dateStr;
+            }
+        });
+    });
+
+    // 若 comboMeta 里已有 clip/full 状态但尚未在 schedules 中计入，补计 1 次，避免漏算
+    Object.entries(state.comboMeta || {}).forEach(([k, meta]) => {
+        if (!meta || meta.status !== dim) return;
+        if (countedComboKeys.has(k)) return;
+        const { song } = parseComboKey(k);
+        if (!song) return;
+        if (!statsMap.has(song)) {
+            statsMap.set(song, { song, count: 0, lastDate: '' });
+        }
+        const entry = statsMap.get(song);
+        entry.count += 1;
+    });
+
+    return Array.from(statsMap.values());
+}
+
+function renderPublishStatsView() {
+    const container = document.getElementById('stats-render-container');
+    if (!container) return;
+
+    const dimLabel = statsDimension === 'full' ? '完整统计' : '片段统计';
+    const winLabel = STATS_WINDOW_TEXT[statsWindowKey] || '近14天';
+    const viewLabel = statsViewStyle === 'rank' ? '双栏排行' : (statsViewStyle === 'bars' ? '细条对比' : '冷热分桶');
+
+    const headingEl = document.getElementById('stats-panel-heading');
+    if (headingEl) headingEl.textContent = `${dimLabel} · ${viewLabel}（${winLabel}）`;
+
+    const subEl = document.getElementById('stats-panel-sub');
+    if (subEl) subEl.textContent = `仅统计「${statsDimension === 'full' ? '完整' : '片段'}」维度`;
+
+    const rows = computeSeparatedSongStats(statsDimension, statsWindowKey);
+    if (!rows.length) {
+        container.innerHTML = `<div class="py-6 text-center text-[13px] text-sage-muted">暂无曲目统计数据</div>`;
+        return;
+    }
+
+    if (statsViewStyle === 'rank') {
+        const most = rows.slice().sort((a, b) => b.count - a.count || b.lastDate.localeCompare(a.lastDate)).slice(0, 6);
+        const least = rows.slice().sort((a, b) => a.count - b.count || a.song.localeCompare(b.song)).slice(0, 6);
+
+        container.innerHTML = `
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div class="rounded-xl p-3 bg-sage-tint/65 border border-sage-border flex flex-col gap-2">
+                    <div class="flex items-center justify-between text-[12.5px] font-extrabold text-forest">
+                        <span>${dimLabel} · 发得最多</span>
+                        <span class="font-mono text-[11px] text-sage-muted">${winLabel}</span>
+                    </div>
+                    ${most.map((it, idx) => `
+                        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-sage-border/80 flex items-center justify-between gap-2 text-[12.5px]">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                                <span class="w-5 h-5 rounded bg-forest-mist text-forest font-mono text-[11px] font-extrabold flex items-center justify-center shrink-0">${idx + 1}</span>
+                                <span class="font-bold text-sage-ink truncate">《${escapeHtml(it.song)}》</span>
+                            </div>
+                            <div class="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px]">
+                                <span class="text-sage-muted">${it.lastDate ? it.lastDate.slice(5) : '未发'}</span>
+                                <span class="px-2 py-0.5 rounded-full bg-forest-mist text-forest font-extrabold">${it.count}次</span>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+
+                <div class="rounded-xl p-3 bg-sage-tint/65 border border-sage-border flex flex-col gap-2">
+                    <div class="flex items-center justify-between text-[12.5px] font-extrabold text-sage-ink">
+                        <span>${dimLabel} · 发得最少</span>
+                        <span class="font-mono text-[11px] text-sage-muted">${winLabel}</span>
+                    </div>
+                    ${least.map((it, idx) => `
+                        <div class="px-2.5 py-1.5 rounded-lg bg-white border border-sage-border/80 flex items-center justify-between gap-2 text-[12.5px]">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                                <span class="w-5 h-5 rounded bg-sage-tint text-sage-muted font-mono text-[11px] font-extrabold flex items-center justify-center shrink-0">${idx + 1}</span>
+                                <span class="font-bold text-sage-ink truncate">《${escapeHtml(it.song)}》</span>
+                            </div>
+                            <div class="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px]">
+                                <span class="text-sage-muted">${it.lastDate ? it.lastDate.slice(5) : '未发'}</span>
+                                <span class="px-2 py-0.5 rounded-full bg-sage-tint text-sage-muted font-bold">${it.count}次</span>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+        `;
+        return;
+    }
+
+    if (statsViewStyle === 'bars') {
+        const sorted = rows.slice().sort((a, b) => b.count - a.count || a.song.localeCompare(b.song));
+        const maxCnt = Math.max(1, ...sorted.map(x => x.count));
+        const barColor = statsDimension === 'full' ? 'bg-emeraldok' : 'bg-sky-600';
+
+        container.innerHTML = sorted.slice(0, 16).map(it => {
+            const pct = it.count === 0 ? 4 : Math.max(10, Math.round((it.count / maxCnt) * 100));
+            return `
+                <div class="px-3 py-2 rounded-xl bg-sage-tint/55 border border-sage-border/80 flex flex-col gap-1.5">
+                    <div class="flex items-center justify-between gap-2 text-[12.5px]">
+                        <span class="font-extrabold text-sage-ink truncate">《${escapeHtml(it.song)}》</span>
+                        <span class="font-mono text-[11.5px] text-sage-muted shrink-0">${it.count} 次 · ${it.lastDate ? '最近 ' + it.lastDate.slice(5) : '未发'}</span>
+                    </div>
+                    <div class="w-full h-1.5 rounded-full bg-white overflow-hidden">
+                        <div class="h-full rounded-full ${it.count > 0 ? barColor : 'bg-sage-border'}" style="width:${pct}%"></div>
+                    </div>
+                </div>
+            `;
+        }).join('');
+        return;
+    }
+
+    // buckets
+    const hot = rows.filter(x => x.count >= 2).sort((a, b) => b.count - a.count);
+    const once = rows.filter(x => x.count === 1);
+    const zero = rows.filter(x => x.count === 0);
+
+    const renderBucketCard = (title, list, badgeCls) => `
+        <div class="rounded-xl p-3 bg-sage-tint/55 border border-sage-border/80 flex flex-col gap-2">
+            <div class="flex items-center justify-between text-[12.5px] font-extrabold text-sage-ink">
+                <span>${title}</span>
+                <span class="font-mono text-[11.5px] text-sage-muted">${list.length} 首</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+                ${list.length
+                    ? list.map(x => `<span class="px-2.5 py-1 rounded-full bg-white border border-sage-border text-[12px] font-bold text-sage-ink inline-flex items-center gap-1">《${escapeHtml(x.song)}》<span class="font-mono text-[11px] ${badgeCls}">${x.count}次</span></span>`).join('')
+                    : `<span class="text-[12px] text-sage-muted">当前范围暂无此档曲目</span>`
+                }
+            </div>
+        </div>
+    `;
+
+    container.innerHTML =
+        renderBucketCard(`${dimLabel} · 高频（≥2次）`, hot, 'text-forest font-extrabold') +
+        renderBucketCard(`${dimLabel} · 发过1次`, once, 'text-sage-muted font-bold') +
+        renderBucketCard(`${dimLabel} · 尚未发布（0次）`, zero, 'text-sage-muted');
+}

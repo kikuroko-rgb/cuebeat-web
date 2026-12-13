@@ -288,3 +288,275 @@ function getActiveSnoozedCombos() {
     });
     return list;
 }
+// =====================================================================
+// 本地歌名与亮点智能识别引擎（零 API · 词典/常用字/错别字精确优先 + 多曲目拆分）
+// =====================================================================
+const SONG_ALIAS_DICTIONARY = {
+    '回不去': '在那天回不去的路上',
+    '回不去的路': '在那天回不去的路上',
+    '金斧子': '金斧子银斧子',
+    '银斧子': '金斧子银斧子',
+    '雅典娜': '我的雅典娜',
+    '像风一样': '钢琴组曲·像风一样',
+    '风': '钢琴组曲·像风一样',
+    '你还要我怎样': '钢琴组曲·你还要我怎样',
+    '哑巴': '钢琴组曲·哑巴',
+    '刚刚好': '钢琴组曲·刚刚好',
+    '最好': '钢琴组曲·最好',
+    '爱好': '钢琴组曲·爱好',
+    '违背': '违背的青春',
+    '青春': '违背的青春',
+    '凤毛': '凤毛麟角',
+    '深深': '深深爱过你',
+    '女鞋': '高跟鞋',
+    '高跟鞋': '女鞋',
+    '粉砖': '粉钻',
+    '粉钻儿': '粉钻',
+    '没人': '媚人',
+    '美人': '媚人',
+    '离别': '在那天回不去的路上',
+    '认真的学': '认真的雪'
+};
+
+function getMergedSongAliases() {
+    const disabled = (typeof state !== 'undefined' && Array.isArray(state.disabledBuiltinAliases))
+        ? new Set(state.disabledBuiltinAliases)
+        : new Set();
+    const baseFiltered = {};
+    Object.entries(SONG_ALIAS_DICTIONARY).forEach(([k, v]) => {
+        if (!disabled.has(k)) baseFiltered[k] = v;
+    });
+    const custom = (typeof state !== 'undefined' && state.customSongAliases && typeof state.customSongAliases === 'object')
+        ? state.customSongAliases
+        : {};
+    return { ...baseFiltered, ...custom };
+}
+
+// 为弹窗顶部提取高精度候选歌名（纯歌名数组，结合错字映射 + 共享字 + 常用亮点曲）
+function getHighConfidenceSongGuesses(rawLine, showSongs) {
+    const songs = Array.isArray(showSongs) ? showSongs : [];
+    const text = String(rawLine || '').trim();
+    const normText = normalizeSongForMatch(text);
+    const ranked = [];
+    const seen = new Set();
+
+    const pushCandidate = (song, score) => {
+        if (!song || seen.has(song) || !songs.includes(song)) return;
+        seen.add(song);
+        ranked.push({ song, score });
+    };
+
+    const merged = getMergedSongAliases();
+    Object.entries(merged).forEach(([alias, canonical]) => {
+        const matched = songs.find(s => s === canonical || normalizeSongForMatch(s).includes(normalizeSongForMatch(canonical)));
+        if (matched && normText && normText.includes(normalizeSongForMatch(alias))) {
+            pushCandidate(matched, 100 + alias.length * 5);
+        }
+    });
+
+    const chars = Array.from(new Set(normText.split(''))).filter(c => /[一-龥]/.test(c));
+    songs.forEach(s => {
+        const core = normalizeSongForMatch(s.replace(/^钢琴组曲[·.\s-]*/, ''));
+        let hitChars = 0;
+        chars.forEach(c => {
+            if (core.includes(c)) hitChars++;
+        });
+        if (hitChars > 0) {
+            pushCandidate(s, 50 + hitChars * 12 - Math.abs(core.length - normText.length));
+        }
+    });
+
+    const frequentPool = ['媚人', '粉钻', '在那天回不去的路上', '认真的雪', '违背的青春', '念', '野心', '绅士', '演员', '天外来物', '骆驼', '丑八怪', '动物世界', '怪咖', '渡'];
+    frequentPool.forEach((name, idx) => {
+        const found = songs.find(s => s === name || s.endsWith(name));
+        if (found) pushCandidate(found, 20 - idx);
+    });
+
+    songs.forEach((s, idx) => {
+        pushCandidate(s, 5 - idx * 0.01);
+    });
+
+    ranked.sort((a, b) => b.score - a.score);
+    return ranked.slice(0, 15).map(r => r.song);
+}
+
+// 从一句未直中文本中提取错别字触发词（例如“没人 太好听了” -> “没人”）
+function extractWrongTriggerToken(rawLine, chosenSong) {
+    const clean = String(rawLine || '').trim();
+    if (!clean) return '';
+    const firstChunk = clean.split(/[\s，,。.！!？?：:；;、]+/)[0].replace(/^[《<【「]+|[》>】」]+$/g, '').trim();
+    if (!firstChunk || firstChunk.length > 8) return '';
+    if (normalizeSongForMatch(firstChunk) === normalizeSongForMatch(chosenSong)) return '';
+    return firstChunk;
+}
+
+function normalizeSongForMatch(str) {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/[《》<>【】「」()（）·\s\-_，,。.！!？?：:；;、]/g, '');
+}
+
+function escapeRegExpForMatch(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findSongHitAtPos(text, startIdx, showSongs) {
+    const songs = Array.isArray(showSongs) ? showSongs : [];
+    const sub = text.slice(startIdx);
+    if (!sub.trim()) return null;
+
+    const mergedAliases = getMergedSongAliases();
+
+    // 1. 常用字 / 别名 / 错别字映射优先（长词优先）
+    const aliases = Object.keys(mergedAliases).sort((a, b) => b.length - a.length);
+    for (const alias of aliases) {
+        const canonical = mergedAliases[alias];
+        const showSong = songs.find(s =>
+            s === canonical ||
+            normalizeSongForMatch(s).includes(normalizeSongForMatch(canonical))
+        );
+        if (!showSong) continue;
+
+        if (alias.length === 1) {
+            const re = new RegExp(`(?:^|[\\s，,。.！!？?：:；;、《<【「])(${escapeRegExpForMatch(alias)})(?:$|[\\s，,。.！!？?：:；;、》>】」])`);
+            const m = sub.match(re);
+            if (m && typeof m.index === 'number') {
+                const off = m[0].indexOf(m[1]);
+                const pos = startIdx + m.index + (off >= 0 ? off : 0);
+                return {
+                    song: showSong,
+                    token: alias,
+                    absStart: pos,
+                    absEnd: pos + alias.length,
+                    reason: `常用字/映射「${alias}」`
+                };
+            }
+        } else {
+            const idxInSub = sub.indexOf(alias);
+            if (idxInSub !== -1) {
+                return {
+                    song: showSong,
+                    token: alias,
+                    absStart: startIdx + idxInSub,
+                    absEnd: startIdx + idxInSub + alias.length,
+                    reason: `映射/错别字「${alias}」`
+                };
+            }
+        }
+    }
+
+    // 2. 本场歌单全名或去前缀核心词匹配（长词优先，取消无词典两字子串盲猜）
+    const items = [];
+    songs.forEach(s => {
+        const core = s.replace(/^钢琴组曲[·.\s-]*/, '').trim();
+        if (s.length >= 2) items.push({ song: s, token: s, reason: `歌名「${s}」` });
+        if (core.length >= 2 && core !== s) items.push({ song: s, token: core, reason: `核心词「${core}」` });
+    });
+    items.sort((a, b) => b.token.length - a.token.length);
+
+    for (const it of items) {
+        const idxInSub = sub.indexOf(it.token);
+        if (idxInSub !== -1) {
+            return {
+                song: it.song,
+                token: it.token,
+                absStart: startIdx + idxInSub,
+                absEnd: startIdx + idxInSub + it.token.length,
+                reason: it.reason
+            };
+        }
+    }
+
+    // 3. 单字歌名仅在独立词边界或句首/标点后出现时匹配
+    for (const s of songs) {
+        const core = s.replace(/^钢琴组曲[·.\s-]*/, '').trim();
+        if (core.length === 1) {
+            const re = new RegExp(`(?:^|[\\s，,。.！!？?：:；;、《<【「])(${escapeRegExpForMatch(core)})(?:$|[\\s，,。.！!？?：:；;、》>】」])`);
+            const m = sub.match(re);
+            if (m && typeof m.index === 'number') {
+                const off = m[0].indexOf(m[1]);
+                const pos = startIdx + m.index + (off >= 0 ? off : 0);
+                return {
+                    song: s,
+                    token: core,
+                    absStart: pos,
+                    absEnd: pos + core.length,
+                    reason: `单字歌名「${core}」`
+                };
+            }
+        }
+    }
+
+    return null;
+}
+
+function parseMultiSongHighlights(rawInput, showSongs) {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return [];
+
+    const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const results = [];
+
+    lines.forEach(line => {
+        const hits = [];
+        let cursor = 0;
+        while (cursor < line.length) {
+            const hit = findSongHitAtPos(line, cursor, showSongs);
+            if (!hit) break;
+            if (hits.length === 0 || hit.absStart >= hits[hits.length - 1].absEnd) {
+                hits.push(hit);
+                cursor = hit.absEnd;
+            } else {
+                cursor = hit.absStart + 1;
+            }
+        }
+
+        if (hits.length === 0) {
+            results.push({
+                matchedSong: '',
+                extractedNote: line,
+                matchReason: '未匹配到歌名',
+                rawLine: line
+            });
+            return;
+        }
+
+        if (hits.length === 1) {
+            const h = hits[0];
+            let note = (line.slice(0, h.absStart) + ' ' + line.slice(h.absEnd))
+                .replace(/[《》<>【】「」]/g, '')
+                .replace(/^[\s，,。.！!？?：:；;、-]+|[\s，,。.！!？?：:；;、-]+$/g, '')
+                .trim();
+            results.push({
+                matchedSong: h.song,
+                extractedNote: note || line,
+                matchReason: h.reason,
+                rawLine: line
+            });
+            return;
+        }
+
+        for (let i = 0; i < hits.length; i++) {
+            const cur = hits[i];
+            const nextStart = (i + 1 < hits.length) ? hits[i + 1].absStart : line.length;
+            let seg = line.slice(cur.absEnd, nextStart)
+                .replace(/[《》<>【】「」]/g, '')
+                .replace(/^[\s，,。.！!？?：:；;、-]+|[\s，,。.！!？?：:；;、-]+$/g, '')
+                .trim();
+            results.push({
+                matchedSong: cur.song,
+                extractedNote: seg || `${cur.token}（已识别）`,
+                matchReason: `${cur.reason} · 多曲拆分`,
+                rawLine: line
+            });
+        }
+    });
+
+    return results;
+}
+
+function matchSongAndExtractHighlight(rawInput, showSongs) {
+    const list = parseMultiSongHighlights(rawInput, showSongs);
+    const firstHit = list.find(x => x.matchedSong);
+    return firstHit || null;
+}

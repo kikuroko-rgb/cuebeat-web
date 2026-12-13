@@ -285,7 +285,7 @@ function base64ToUtf8(b64) {
 
 function buildCurrentPayload() {
     return {
-        version: 10,
+        version: 11,
         updatedAt: Date.now(),
         baseSongs: state.baseSongs,
         shows: state.shows,
@@ -295,6 +295,12 @@ function buildCurrentPayload() {
         showRequests: state.showRequests,
         comboMeta: state.comboMeta,
         showNotes: state.showNotes,
+        showCasualNotes: state.showCasualNotes,
+        songScheduleDates: state.songScheduleDates,
+        highlightOrder: state.highlightOrder,
+        customSongAliases: state.customSongAliases,
+        disabledBuiltinAliases: state.disabledBuiltinAliases,
+        pendingHighlights: state.pendingHighlights,
         schedules: state.schedules,
         focusShowIds: state.focusShowIds,
         useAllShowsPool: state.useAllShowsPool
@@ -398,9 +404,23 @@ async function pullDataFromGitHub(silent = false) {
         if (data.showRequests) state.showRequests = data.showRequests;
         if (data.comboMeta) state.comboMeta = data.comboMeta;
         if (data.showNotes) state.showNotes = data.showNotes;
+        if (data.showCasualNotes) state.showCasualNotes = data.showCasualNotes;
+        if (data.songScheduleDates) state.songScheduleDates = data.songScheduleDates;
+        if (data.highlightOrder) state.highlightOrder = data.highlightOrder;
+        if (data.customSongAliases) state.customSongAliases = data.customSongAliases;
+        if (Array.isArray(data.disabledBuiltinAliases)) state.disabledBuiltinAliases = data.disabledBuiltinAliases;
+        if (data.pendingHighlights) state.pendingHighlights = data.pendingHighlights;
         if (data.schedules) state.schedules = data.schedules;
         if (Array.isArray(data.focusShowIds)) state.focusShowIds = data.focusShowIds;
         if (typeof data.useAllShowsPool === 'boolean') state.useAllShowsPool = data.useAllShowsPool;
+
+        // 云端拉回来的历史数据也可能带重复排期，落地前先合并一次
+        if (typeof dedupeAllSchedules === 'function') {
+            const mergedDupCount = dedupeAllSchedules();
+            if (mergedDupCount > 0) {
+                setTimeout(() => showToast(`已合并 ${mergedDupCount} 条重复排期`, 'info'), 500);
+            }
+        }
 
         localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(buildCurrentPayload()));
         ghConfig.lastSyncedAt = Date.now();
@@ -460,7 +480,15 @@ function importBackupJson(event) {
             if (data.showRequests) state.showRequests = data.showRequests;
             if (data.comboMeta) state.comboMeta = data.comboMeta;
             if (data.showNotes) state.showNotes = data.showNotes;
+            if (data.showCasualNotes) state.showCasualNotes = data.showCasualNotes;
+        if (data.songScheduleDates) state.songScheduleDates = data.songScheduleDates;
+            if (data.highlightOrder) state.highlightOrder = data.highlightOrder;
+            if (data.customSongAliases) state.customSongAliases = data.customSongAliases;
+            if (Array.isArray(data.disabledBuiltinAliases)) state.disabledBuiltinAliases = data.disabledBuiltinAliases;
+            if (data.pendingHighlights) state.pendingHighlights = data.pendingHighlights;
             if (data.schedules) state.schedules = data.schedules;
+
+            if (typeof dedupeAllSchedules === 'function') dedupeAllSchedules();
 
             await saveState();
             refreshAllViews();
