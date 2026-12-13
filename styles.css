@@ -801,7 +801,7 @@ html, body {
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 5px;
     padding-right: 4px;
 }
 .sched-status-group.is-muted {
@@ -809,14 +809,14 @@ html, body {
     pointer-events: none;
 }
 .sched-status-key {
-    width: 26px;
-    height: 22px;
+    width: 34px;
+    height: 34px;
     padding: 0;
-    border-radius: 6px;
+    border-radius: 8px;
     border: 1px solid #D5DFD9;
     background-color: #FFFFFF;
     color: #7A8A80;
-    font-size: 11.5px;
+    font-size: 12.5px;
     font-weight: 800;
     line-height: 1;
     display: inline-flex;
@@ -836,8 +836,8 @@ html, body {
 
 /* 排期卡打钩反馈：和歌单同手感——勾键弹一下，卡底闪一下绿 */
 @keyframes sched-done-key-pop {
-    0%   { transform: scale(0.8); }
-    55%  { transform: scale(1.18); }
+    0%   { transform: scale(0.86); }
+    55%  { transform: scale(1.10); }
     100% { transform: scale(1); }
 }
 @keyframes sched-done-row-flash {
@@ -973,8 +973,7 @@ html, body {
 }
 
 @media (max-width: 420px) {
-    .sched-status-key { width: 23px; height: 20px; font-size: 11px; border-radius: 5px; }
-    .sched-status-group { gap: 3px; padding-right: 2px; }
+    /* 状态键不再随窄屏缩小：34px 是触摸底线，缩小等于点不到 */
     .sched-tag { font-size: 10.5px; }
     .sched-badge { font-size: 10.5px; padding: 0 4px; }
     .sched-badge-req,
@@ -1069,7 +1068,8 @@ nav .bg-forest {
 }
 
 /* 排期日程大卡片：有排期的日子用更清晰的边框与顶部日期条区分
-   拖拽落点卡除外——它的珊瑚浅底由 .sched-drop-target 给，不能再被这里的白底压掉 */
+   拖拽落点卡必须排除——它的珊瑚浅底由 .sched-drop-target 给，
+   ID 权重会压掉类权重，这里漏掉 :not() 高亮就看不见了 */
 #schedule-board-list > div:not(.sched-drop-target) {
     background-color: #FFFFFF !important;
     border-color: #DCE5DF !important;
@@ -1084,7 +1084,7 @@ nav .bg-forest {
 .sched-task {
     background-color: #F8FAF9 !important;
     border-color: #DFE7E2 !important;
-    padding: 8px 10px !important;
+    padding: 9px 10px !important;
     border-radius: 11px !important;
 }
 .sched-task-row-priority {
@@ -1180,12 +1180,6 @@ nav .bg-forest {
     background-color: #F4F7F6 !important;
     border-color: #D5E0DC !important;
 }
-
-/* =====================================================================
-   发布日历的子视图标签（时间轴 / 月历 / 发布统计）
-   状态只由一个 .is-active 类驱动，JS 不再重写整串 class —— 以前每点一次
-   标签都会被覆盖回旧的 px-2.5 / 13px，把缩短标签的排版收益吃掉
-   ===================================================================== */
 .cal-submode-btn {
     color: #5A6B62;
     font-weight: 700;
@@ -1199,4 +1193,122 @@ nav .bg-forest {
     color: #FFFFFF;
     font-weight: 800;
     box-shadow: 0 1px 2px rgba(20, 46, 34, 0.12);
+}
+
+/* =====================================================================
+   歌单小卡片：排期日期 + 发布状态（DA 轮新增）
+   状态键四色与排期卡 / 歌单状态键保持同一套语义：
+   待发深绿 · 片段蓝 · 整曲绿 · 素材不足玫红
+   ===================================================================== */
+.sqc-sched-chip {
+    flex: none;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #2F5D4A;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.sqc-sched-chip:hover {
+    border-color: #93B79F;
+}
+.sqc-sched-chip.is-current {
+    background-color: #1D4735;
+    border-color: #1D4735;
+    color: #FFFFFF;
+}
+.sqc-sched-input {
+    padding: 5px 9px;
+    border-radius: 999px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #143628;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.2;
+    cursor: pointer;
+}
+.sqc-sched-input:focus {
+    outline: none;
+    border-color: #1D4735;
+}
+
+.sqc-status-key {
+    padding: 6px 1px;
+    border-radius: 9px;
+    border: 1px solid #D5DFD9;
+    background-color: #FFFFFF;
+    color: #5A6B62;
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.sqc-status-key:hover {
+    border-color: #93B79F;
+    color: #1D4735;
+}
+.sqc-status-key.is-on-pending {
+    background-color: #1D4735;
+    border-color: #1D4735;
+    color: #FFFFFF;
+}
+.sqc-status-key.is-on-clip {
+    background-color: #0284C7;
+    border-color: #0284C7;
+    color: #FFFFFF;
+}
+.sqc-status-key.is-on-full {
+    background-color: #16A34A;
+    border-color: #16A34A;
+    color: #FFFFFF;
+}
+.sqc-status-key.is-on-insufficient {
+    background-color: #E11D48;
+    border-color: #E11D48;
+    color: #FFFFFF;
+}
+
+/* =====================================================================
+   歌单小卡片：标题行星标图标 + 备注输入框加大（DB 轮）
+   星标未标描边 #B9C6BF / 已标填暖橙 #C08552（沿用优先级的低饱和橙）
+   ===================================================================== */
+.sqc-star-btn {
+    padding: 4px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    line-height: 0;
+    transition: background-color 0.15s;
+}
+.sqc-star-btn:hover {
+    background-color: #EDF2EF;
+}
+.sqc-star-icon {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: #B9C6BF;
+    stroke-width: 1.6;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    transition: fill 0.15s, stroke 0.15s;
+}
+.sqc-star-btn.on .sqc-star-icon {
+    fill: #C08552;
+    stroke: #C08552;
+}
+
+/* 备注输入框：原来 2 行太窄，改成 5 行起、13px 正文
+   .notes-unified-input 里字号行高带 !important，这里必须同级覆盖 */
+.sqc-note-input {
+    min-height: 122px;
+    font-size: 13px !important;
+    line-height: 1.65 !important;
 }

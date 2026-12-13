@@ -594,15 +594,15 @@
         <section id="view-calendar" class="tab-view hidden flex-1 flex flex-col gap-3">
             <div class="bg-white rounded-2xl p-1.5 border border-sage-border shadow-soft flex items-center justify-between gap-2 shrink-0">
                 <div class="grid grid-cols-3 gap-1 bg-sage-tint p-0.5 rounded-xl flex-1">
-                    <button onclick="setCalSubMode('timeline')" data-calsub="timeline" class="cal-submode-btn is-active py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('timeline')" data-calsub="timeline" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1 transition">
                         <i data-lucide="list-ordered" class="w-3.5 h-3.5"></i>
                         <span>时间轴</span>
                     </button>
-                    <button onclick="setCalSubMode('month')" data-calsub="month" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('month')" data-calsub="month" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1 transition">
                         <i data-lucide="calendar-days" class="w-3.5 h-3.5"></i>
                         <span>月历</span>
                     </button>
-                    <button onclick="setCalSubMode('stats')" data-calsub="stats" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] flex items-center justify-center gap-1 transition">
+                    <button onclick="setCalSubMode('stats')" data-calsub="stats" class="cal-submode-btn py-1.5 px-2 rounded-lg text-[12.5px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1 transition">
                         <i data-lucide="bar-chart-3" class="w-3.5 h-3.5"></i>
                         <span>发布统计</span>
                     </button>
@@ -652,13 +652,13 @@
 
                     <div class="flex flex-wrap items-center gap-3 text-[13px] text-sage-muted bg-sage-tint/80 px-3 py-1.5 rounded-xl">
                         <span class="flex items-center gap-1 font-bold text-emeraldok">
-                            <span class="w-2 h-2 rounded-full bg-emeraldok"></span>已发整曲
+                            <span class="w-2 h-2 rounded-full bg-emeraldok"></span>整·已发整曲
                         </span>
                         <span class="flex items-center gap-1 font-bold text-sky-600">
-                            <span class="w-2 h-2 rounded-full bg-sky-500"></span>已发片段
+                            <span class="w-2 h-2 rounded-full bg-sky-500"></span>片·已发片段
                         </span>
                         <span class="flex items-center gap-1 font-bold text-amberwarm-dark">
-                            <span class="w-2 h-2 rounded-full bg-amberwarm"></span>排期·待发
+                            <span class="w-2 h-2 rounded-full bg-amberwarm"></span>排·排期/待发
                         </span>
                     </div>
 
@@ -1370,5 +1370,76 @@
     <script src="./storage-sync.js"></script>
     <script src="./setlist-rules.js"></script>
     <script src="./app-ui.js"></script>
+    <!-- =========================================================
+         弹出小卡片：场次歌单 & 排期工作台 通用（看发布次数/改星标/写备注）
+    ========================================================== -->
+    <!-- 点遮罩不再关闭：备注没保存就误触外面会直接丢内容，只留 ✕ / 「关闭」两个出口 -->
+    <div id="song-quick-card-modal" class="hidden fixed inset-0 z-50 bg-sage-ink/40 backdrop-blur-xs flex items-center justify-center p-4">
+        <div class="modal-pop bg-white rounded-3xl border border-sage-border max-w-sm w-full p-4 sm:p-5 shadow-2xl flex flex-col gap-3 max-h-[88vh] overflow-y-auto">
+            <div class="flex items-start justify-between gap-2 pb-2 border-b border-sage-border">
+                <div class="min-w-0">
+                    <h3 id="sqc-song-title" class="text-[16px] font-extrabold text-sage-ink truncate">《--》</h3>
+                    <p id="sqc-show-title" class="text-[11.5px] text-sage-muted truncate mt-0.5">--</p>
+                </div>
+                <div class="flex items-center gap-0.5 shrink-0">
+                    <button type="button" id="sqc-star-btn" onclick="toggleSongQuickCardStar()" title="标为星标" aria-label="标为星标" aria-pressed="false" class="sqc-star-btn cursor-pointer">
+                        <svg class="sqc-star-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.72 5.52 6.09.89-4.41 4.3 1.04 6.07L12 17.1l-5.44 2.88 1.04-6.07-4.41-4.3 6.09-.89z"/></svg>
+                    </button>
+                    <button type="button" onclick="closeSongQuickCardModal()" class="p-1.5 rounded-full hover:bg-sage-tint text-sage-muted shrink-0 cursor-pointer">
+                        <i data-lucide="x" class="w-4 h-4"></i>
+                    </button>
+                </div>
+            </div>
+
+            <!-- 近期发布情况（片段 / 完整分开统计） -->
+            <div class="rounded-xl bg-sage-tint/75 border border-sage-border/80 px-3 py-2 flex flex-col gap-1">
+                <div class="flex items-center justify-between text-[12px]">
+                    <span class="font-bold text-sage-muted">近期发布记录</span>
+                    <span id="sqc-publish-summary" class="font-mono font-extrabold text-forest">近期未发</span>
+                </div>
+                <p id="sqc-publish-detail" class="text-[11.5px] text-sage-muted font-mono">片段 0 次 · 完整 0 次</p>
+            </div>
+
+            <!-- 排期日期：直接看到排在哪天，一键改到今天/明天或自己挑一天 -->
+            <div class="rounded-xl bg-sage-tint/75 border border-sage-border/80 px-3 py-2 flex flex-col gap-1.5">
+                <div class="flex items-center justify-between gap-2 text-[12px]">
+                    <span class="font-bold text-sage-muted">排期日期</span>
+                    <span id="sqc-sched-value" class="font-mono font-bold text-sage-muted">未排期</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    <button type="button" id="sqc-sched-today" onclick="setSongQuickCardSchedule('today')" class="sqc-sched-chip">今天</button>
+                    <button type="button" id="sqc-sched-tomorrow" onclick="setSongQuickCardSchedule('tomorrow')" class="sqc-sched-chip">明天</button>
+                    <input type="date" id="sqc-sched-input" onchange="setSongQuickCardSchedule(this.value)" title="点这里挑具体日期" class="sqc-sched-input flex-1 min-w-0">
+                </div>
+            </div>
+
+            <!-- 发布状态：四档直点，与标题同一行（不再单独占一行） -->
+            <div class="flex items-center gap-2">
+                <span class="text-[11.5px] font-bold text-sage-ink shrink-0">发布状态</span>
+                <div class="grid grid-cols-4 gap-1 flex-1 min-w-0">
+                    <button type="button" data-sqc-status="pending" onclick="setSongQuickCardStatus('pending')" class="sqc-status-key">待发</button>
+                    <button type="button" data-sqc-status="clip" onclick="setSongQuickCardStatus('clip')" class="sqc-status-key">片段</button>
+                    <button type="button" data-sqc-status="full" onclick="setSongQuickCardStatus('full')" class="sqc-status-key">整曲</button>
+                    <button type="button" data-sqc-status="insufficient" onclick="setSongQuickCardStatus('insufficient')" class="sqc-status-key">素材不足</button>
+                </div>
+            </div>
+
+            <!-- 星标已收进标题行右侧图标；改名入口整块删除 -->
+            <!-- 直接添加 / 修改备注 -->
+            <div class="flex flex-col gap-1.5">
+                <label for="sqc-note-input" class="text-[12px] font-bold text-sage-ink">备注 / 亮点</label>
+                <textarea id="sqc-note-input" rows="5" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();saveSongQuickCardNote();}" placeholder="输入备注或亮点（留空保存可清除）..." class="sqc-note-input notes-unified-input w-full bg-sage-tint border border-sage-border rounded-xl px-3 py-2 focus:outline-none focus:bg-white focus:border-forest resize-none"></textarea>
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-1">
+                <button type="button" onclick="closeSongQuickCardModal()" class="px-3.5 py-2 rounded-xl bg-sage-tint text-sage-muted text-[12.5px] font-bold hover:text-sage-ink transition cursor-pointer">
+                    关闭
+                </button>
+                <button type="button" onclick="saveSongQuickCardNote()" class="px-4 py-2 rounded-xl bg-coral hover:bg-coral-hover text-white text-[12.5px] font-extrabold shadow-coral transition cursor-pointer">
+                    保存备注
+                </button>
+            </div>
+        </div>
+    </div>
 </body>
 </html>

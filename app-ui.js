@@ -490,12 +490,12 @@ function renderScheduleWorkspaceBoard() {
                         <div data-sched-task="${escapeHtml(task.id)}" data-sched-date="${dateStr}" onclick="schedRowClick(event, '${dateStr}', '${task.id}')" class="sched-task ${rowCls}${donePopCls}${schedSelectMode ? ' sched-task-selectable' : ''}${isPicked ? ' is-picked' : ''}">
                             <div class="flex items-center justify-between gap-2">
                                 ${schedSelectMode ? `<span class="sched-pick-circle${isPicked ? ' is-on' : ''}">${isPicked ? SETLIST_STATUS_DONE_SVG : ''}</span>` : ''}
-                                <div class="min-w-0 flex-1 flex items-center gap-1.5 flex-nowrap overflow-hidden">
+                                <div class="min-w-0 flex-1 flex items-center gap-1 flex-nowrap overflow-hidden">
                                     ${isOverdue ? '<span class="sched-badge sched-badge-overdue shrink-0">逾期</span>' : ''}
-                                    <span class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[40%] min-w-0 shrink-0">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
+                                    <span class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[36%] min-w-0 shrink-0">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
                                     <span class="flex items-center gap-[3px] min-w-0">
                                         ${catBeforeHtml}
-                                        <span class="text-[13px] sm:text-[15px] font-extrabold truncate ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
+                                        <span onclick="event.stopPropagation(); if(!schedSelectMode) openSongQuickCardModal('${escapeJs(task.showId)}', '${escapeJs(task.song)}');" title="点击弹出小卡片" class="text-[13px] sm:text-[15px] font-extrabold truncate cursor-pointer hover:underline ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
                                         ${catAfterHtml}
                                     </span>
                                 </div>
@@ -575,28 +575,27 @@ function priorityCopyPrefix(showId, song) {
     return getComboMeta(showId, song).isPriority ? '※' : '';
 }
 
-// 备注取值：歌单里有这首歌的记录 → 一律以记录为准（记录为空就是空）；
-// 只有歌单里已经没有这首歌（记录不存在）时，才回退到排期任务里的旧快照。
-// 以前的 `meta.highlight || snapshot` 会把「已清空的备注」用旧快照顶回来，这个函数就是修那个。
+// =====================================================================
+// 备注读值：歌单里有这首歌的记录 → 以记录为准（记录为空就是空）；
+// 只有歌已经被移出歌单（完全没有记录）时才回退任务快照，保留「删歌后排期仍能复制旧文案」。
+// 注意不能用 getComboMeta 判断存在性：它永远返回对象、highlight 兜底成 ''，永远为真。
+// ⚠️ 这段在外部合并里被整体覆盖过两次，动这里之前先确认两个函数都还在。
+// =====================================================================
 function resolveTaskHighlight(showId, song, snapshot) {
     const key = makeComboKey(showId, song);
-    if (state.comboMeta && Object.prototype.hasOwnProperty.call(state.comboMeta, key)) {
-        return (getComboMeta(showId, song).highlight || '').trim();
-    }
-    return (snapshot || '').trim();
+    const hasRecord = Boolean(state.comboMeta) && Object.prototype.hasOwnProperty.call(state.comboMeta, key);
+    if (!hasRecord) return (snapshot || '').trim();
+    return (getComboMeta(showId, song).highlight || '').trim();
 }
 
-// 备注快照回写：歌单里改/清备注时，把排期任务里那份快照一起更新，
-// 免得歌单删掉这首歌之后，回退用的快照还是很久以前那段文案。
-function syncTaskHighlightSnapshots(showId, songs, highlight) {
-    const list = Array.isArray(songs) ? songs : [songs];
-    const songSet = new Set(list.filter(Boolean).map(s => String(s).trim()));
-    if (songSet.size === 0 || !state.schedules) return;
-    Object.keys(state.schedules).forEach(dateStr => {
-        (state.schedules[dateStr] || []).forEach(task => {
-            if (task && task.showId === showId && songSet.has(String(task.song || '').trim())) {
-                task.highlightSnapshot = highlight || '';
-            }
+// 备注写入时把已存在的排期任务快照一并改写，避免「删了又回来」
+function syncTaskHighlightSnapshots(showId, song, highlight) {
+    const next = (highlight || '').trim();
+    Object.keys(state.schedules || {}).forEach(d => {
+        const arr = state.schedules[d];
+        if (!Array.isArray(arr)) return;
+        arr.forEach(t => {
+            if (t && t.showId === showId && t.song === song) t.highlightSnapshot = next;
         });
     });
 }
@@ -2143,7 +2142,6 @@ async function saveCurrentSongHighlight() {
     const isPriority = document.getElementById('notes-priority-checkbox').checked;
 
     updateComboMeta(showId, song, { highlight, isPriority });
-    syncTaskHighlightSnapshots(showId, song, highlight);
     await saveState();
 
     collapseSingleSongEditor();
@@ -2348,8 +2346,10 @@ async function bulkClearNotesHighlights() {
     });
     if (!ok) return;
 
-    songs.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
-    syncTaskHighlightSnapshots(showId, songs, '');
+    songs.forEach(s => {
+        updateComboMeta(showId, s, { highlight: '', isPriority: false });
+        syncTaskHighlightSnapshots(showId, s, '');
+    });
     await saveState();
 
     exitNotesSelectMode(true);
@@ -2392,8 +2392,10 @@ async function clearAllNotesHighlights() {
     });
     if (!ok) return;
 
-    list.forEach(s => updateComboMeta(showId, s, { highlight: '', isPriority: false }));
-    syncTaskHighlightSnapshots(showId, list, '');
+    list.forEach(s => {
+        updateComboMeta(showId, s, { highlight: '', isPriority: false });
+        syncTaskHighlightSnapshots(showId, s, '');
+    });
     await saveState();
 
     exitNotesSelectMode(true);
@@ -2835,6 +2837,7 @@ async function saveSetlistNote() {
         highlight: trimmed,
         isPriority: Boolean(trimmed) || meta.isPriority
     });
+    syncTaskHighlightSnapshots(showId, ctx.song, trimmed);
 
     const songName = ctx.song;
     await saveState();
@@ -3140,21 +3143,290 @@ function bindSetlistStatusTap() {
     }, true);
 }
 
+let activeQuickCardContext = { showId: '', song: '' };
+
+// 这首歌当前排在哪天：直接扫 schedules（songScheduleDates 只是缓存，可能脏）
+// 同曲有多条时优先取「今天及以后最近的那条」，否则取过去最近的一条
+function findAnyScheduledEntry(showId, song) {
+    const today = getTodayStr();
+    let best = null;
+    Object.keys(state.schedules || {}).forEach(d => {
+        const arr = state.schedules[d];
+        if (!Array.isArray(arr)) return;
+        const task = arr.find(t => t && t.showId === showId && t.song === song);
+        if (!task) return;
+        if (!best) { best = { date: d, task }; return; }
+        const bestFuture = best.date >= today;
+        const curFuture = d >= today;
+        if (curFuture !== bestFuture) {
+            if (curFuture) best = { date: d, task };
+            return;
+        }
+        if (curFuture ? d < best.date : d > best.date) best = { date: d, task };
+    });
+    return best;
+}
+
+// 相对今天的说法：今天 / 明天 / 后天 / N 天后 / 已逾期 N 天
+function schedRelativeLabel(dateStr) {
+    if (!dateStr) return '';
+    const diff = diffDaysBetweenDateStrs(getTodayStr(), dateStr);
+    if (diff === 0) return '今天';
+    if (diff === 1) return '明天';
+    if (diff === 2) return '后天';
+    if (diff > 2) return `${diff} 天后`;
+    return `已逾期 ${-diff} 天`;
+}
+
+async function setSongQuickCardSchedule(target) {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song || !target) return;
+
+    const todayStr = getTodayStr();
+    const toDate = target === 'today'
+        ? todayStr
+        : (target === 'tomorrow' ? addDaysToDateStr(todayStr, 1) : target);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(toDate)) return;
+
+    const hit = findAnyScheduledEntry(showId, song);
+    if (hit && hit.date === toDate) {
+        showToast(`《${song}》已经排在 ${scheduleShortDate(toDate)}`, 'info');
+        openSongQuickCardModal(showId, song);
+        return;
+    }
+
+    if (hit) {
+        // 已排过 → 搬家（同曲跨天搬家，保留 id 与备注快照）
+        const ok = await moveScheduleTaskToDate(hit.date, hit.task.id, toDate);
+        if (!ok) return;   // 失败原因由 moveScheduleTaskToDate 自己 toast
+        renderSetlistView();
+        openSongQuickCardModal(showId, song);
+        return;
+    }
+
+    // 还没排过 → 新建一条待发布排期
+    const res = writeScheduleEntryToDate(showId, song, toDate, 'pending');
+    if (!res || !res.added) {
+        showToast(`没能排进 ${scheduleShortDate(toDate)}，目标那天可能已有这条`, 'warning');
+        return;
+    }
+    await saveState();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    renderSetlistView();
+    updateDrawMetrics();
+    openSongQuickCardModal(showId, song);
+    showToast(`《${song}》已排进 ${scheduleShortDate(toDate)}`, 'success');
+}
+
+async function setSongQuickCardStatus(statusKey) {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song || !statusKey) return;
+
+    const meta = getComboMeta(showId, song);
+    if (meta.status === statusKey) return;   // 点当前档不做事，避免误触把已发翻回未发
+
+    updateComboMeta(showId, song, { status: statusKey, snoozeUntil: null });
+
+    // 已排期那条的 logType 跟着状态走：
+    // 时间轴判定是 st || logType，只改状态会让「回退成待发」在时间轴上仍算已发
+    const logType = statusKey === 'full' ? 'full' : (statusKey === 'clip' ? 'clip' : 'planned');
+    Object.keys(state.schedules || {}).forEach(d => {
+        (state.schedules[d] || []).forEach(t => {
+            if (t && t.showId === showId && t.song === song) t.logType = logType;
+        });
+    });
+
+    await saveState();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+    openSongQuickCardModal(showId, song);
+
+    const label = (SETLIST_STATUS_OPTIONS.find(o => o.key === statusKey) || {}).title || statusKey;
+    showToast(`《${song}》已标为「${label}」`, 'success');
+}
+
+function getSongRecentPublishSummary(songName) {
+    let clipCnt = 0;
+    let fullCnt = 0;
+    let lastClipDate = '';
+    let lastFullDate = '';
+
+    Object.keys(state.schedules || {}).forEach(dateStr => {
+        const list = state.schedules[dateStr] || [];
+        list.forEach(item => {
+            if (!item || item.song !== songName) return;
+            const meta = getComboMeta(item.showId, item.song);
+            const lt = item.logType;
+            const st = (meta.status === 'full' || meta.status === 'clip')
+                ? meta.status
+                : ((lt === 'full' || lt === 'clip') ? lt : meta.status);
+            if (st === 'clip') {
+                clipCnt++;
+                if (!lastClipDate || dateStr > lastClipDate) lastClipDate = dateStr;
+            } else if (st === 'full') {
+                fullCnt++;
+                if (!lastFullDate || dateStr > lastFullDate) lastFullDate = dateStr;
+            }
+        });
+    });
+
+    return { clipCnt, fullCnt, lastClipDate, lastFullDate };
+}
+
+function openSongQuickCardModal(showId, song) {
+    if (!showId || !song) return;
+    if (setlistSelectState.active || schedSelectMode) return;
+
+    activeQuickCardContext = { showId, song };
+    const shObj = (state.shows || []).find(s => s.id === showId);
+    const shIdx = (state.shows || []).findIndex(s => s.id === showId);
+    const meta = getComboMeta(showId, song);
+    const pub = getSongRecentPublishSummary(song);
+
+    const titleEl = document.getElementById('sqc-song-title');
+    const showEl = document.getElementById('sqc-show-title');
+    const sumEl = document.getElementById('sqc-publish-summary');
+    const detEl = document.getElementById('sqc-publish-detail');
+    const starBtn = document.getElementById('sqc-star-btn');
+    const noteInp = document.getElementById('sqc-note-input');
+
+    if (titleEl) titleEl.textContent = `《${song}》`;
+    if (showEl) {
+        showEl.textContent = shObj
+            ? `第 ${shIdx + 1} 场 · ${shObj.title}`
+            : '场次曲目';
+    }
+
+    const totalPub = pub.clipCnt + pub.fullCnt;
+    if (sumEl) {
+        if (totalPub === 0) {
+            sumEl.textContent = '近期未发';
+            sumEl.className = 'font-mono font-bold text-sage-muted';
+        } else {
+            sumEl.textContent = `共发 ${totalPub} 次`;
+            sumEl.className = 'font-mono font-extrabold text-forest';
+        }
+    }
+
+    if (detEl) {
+        const clipPart = pub.clipCnt > 0
+            ? `片段 ${pub.clipCnt} 次${pub.lastClipDate ? `（最近 ${pub.lastClipDate.slice(5)}）` : ''}`
+            : '片段 0 次';
+        const fullPart = pub.fullCnt > 0
+            ? `完整 ${pub.fullCnt} 次${pub.lastFullDate ? `（最近 ${pub.lastFullDate.slice(5)}）` : ''}`
+            : '完整 0 次';
+        detEl.textContent = `${clipPart} · ${fullPart}`;
+    }
+
+    if (starBtn) {
+        // 星标现在是标题行里的小图标，只切 class / title，不写 textContent（会盖掉 SVG）
+        const starred = Boolean(meta.isPriority);
+        starBtn.classList.toggle('on', starred);
+        starBtn.title = starred ? '已标星标，点此取消' : '标为星标';
+        starBtn.setAttribute('aria-label', starBtn.title);
+        starBtn.setAttribute('aria-pressed', starred ? 'true' : 'false');
+    }
+
+    if (noteInp) {
+        noteInp.value = (meta.highlight || '').trim();
+    }
+
+    // 排期日期：已排就显示 MM/DD + 相对说法，未排就写「未排期」
+    const todayStr = getTodayStr();
+    const tomorrowStr = addDaysToDateStr(todayStr, 1);
+    const schedHit = findAnyScheduledEntry(showId, song);
+    const schedValEl = document.getElementById('sqc-sched-value');
+    const schedInputEl = document.getElementById('sqc-sched-input');
+    const todayChip = document.getElementById('sqc-sched-today');
+    const tomorrowChip = document.getElementById('sqc-sched-tomorrow');
+
+    if (schedValEl) {
+        if (schedHit) {
+            const overdue = schedHit.date < todayStr && meta.status !== 'full' && meta.status !== 'clip';
+            schedValEl.textContent = `${scheduleShortDate(schedHit.date)} · ${schedRelativeLabel(schedHit.date)}`;
+            schedValEl.className = overdue
+                ? 'font-mono font-extrabold text-[#C84B2F]'
+                : 'font-mono font-extrabold text-forest';
+        } else {
+            schedValEl.textContent = '未排期';
+            schedValEl.className = 'font-mono font-bold text-sage-muted';
+        }
+    }
+    if (schedInputEl) schedInputEl.value = schedHit ? schedHit.date : '';
+    if (todayChip) todayChip.classList.toggle('is-current', Boolean(schedHit) && schedHit.date === todayStr);
+    if (tomorrowChip) tomorrowChip.classList.toggle('is-current', Boolean(schedHit) && schedHit.date === tomorrowStr);
+
+    // 发布状态四档：只给当前档填色
+    document.querySelectorAll('[data-sqc-status]').forEach(btn => {
+        const key = btn.dataset.sqcStatus;
+        SETLIST_STATUS_OPTIONS.forEach(o => btn.classList.remove(`is-on-${o.key}`));
+        if (key === meta.status) btn.classList.add(`is-on-${key}`);
+    });
+
+    const modal = document.getElementById('song-quick-card-modal');
+    if (modal) modal.classList.remove('hidden');
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+    setTimeout(() => { if (noteInp) noteInp.focus(); }, 40);
+}
+
+function closeSongQuickCardModal() {
+    const modal = document.getElementById('song-quick-card-modal');
+    if (modal) modal.classList.add('hidden');
+    activeQuickCardContext = { showId: '', song: '' };
+}
+
+async function toggleSongQuickCardStar() {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song) return;
+    const prev = getComboMeta(showId, song);
+    const nextStar = !prev.isPriority;
+    updateComboMeta(showId, song, { isPriority: nextStar });
+    await saveState();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    updateDrawMetrics();
+    openSongQuickCardModal(showId, song);
+    showToast(nextStar ? `已为《${song}》加上星标` : `已取消《${song}》星标`, 'success');
+}
+
+async function saveSongQuickCardNote() {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song) return;
+    const noteInp = document.getElementById('sqc-note-input');
+    const trimmed = ((noteInp && noteInp.value) || '').trim();
+    const prev = getComboMeta(showId, song);
+
+    updateComboMeta(showId, song, {
+        highlight: trimmed,
+        isPriority: Boolean(trimmed) || prev.isPriority
+    });
+    syncTaskHighlightSnapshots(showId, song, trimmed);
+
+    await saveState();
+    closeSongQuickCardModal();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    renderNotesSavedHighlightsList();
+    updateDrawMetrics();
+    showToast(trimmed ? `已保存《${song}》备注` : `已清空《${song}》备注`, 'success');
+}
+
 function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo = null, pickMode = false, showHandle = false) {
     const meta = getComboMeta(showId, song);
     const isExcluded = meta.status === 'full' || meta.status === 'insufficient';
 
-    // 状态合一 + 待办式勾选：单击「未」= 直接标为已发整曲，已完成再点 = 撤销；
-    // 要选「片 / 缺」才需要长按 0.4 秒弹四档浮层（见 bindSetlistStatusTap）
     const curOpt = SETLIST_STATUS_OPTIONS.find(o => o.key === meta.status) || SETLIST_STATUS_OPTIONS[0];
     const isDone = meta.status === 'full';
     const statusBtnHtml = `
         <button type="button" data-setlist-status-btn data-status="${meta.status}" title="${isDone ? '点击撤销完成（长按选四档）' : '点击直接标为已发整曲（长按选四档）'}" class="setlist-status-current ${curOpt.cls}">${isDone ? SETLIST_STATUS_DONE_SVG : curOpt.label}</button>
     `;
 
-    // 优先发：状态按钮左边的星标，空星=未标记，实心珊瑚星=已标记，点一下即切换
     const starBtnHtml = `
-        <button type="button" data-setlist-star="${meta.isPriority ? '1' : '0'}" title="${meta.isPriority ? '已标为优先发，点击取消' : '标为优先发（不影响发布状态）'}" class="setlist-star-btn${meta.isPriority ? ' on' : ''}" onclick="toggleSetlistSongPriority('${escapeJs(song)}')">
+        <button type="button" data-setlist-star="${meta.isPriority ? '1' : '0'}" title="${meta.isPriority ? '已标为优先发，点击取消' : '标为优先发（不影响发布状态）'}" class="setlist-star-btn${meta.isPriority ? ' on' : ''}" onclick="event.stopPropagation(); toggleSetlistSongPriority('${escapeJs(song)}')">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.72 5.52 6.09.89-4.41 4.3 1.04 6.07L12 17.1l-5.44 2.88 1.04-6.07-4.41-4.3 6.09-.89z"/></svg>
         </button>
     `;
@@ -3163,25 +3435,19 @@ function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo 
     let rowTintCls = 'setlist-row-regular';
 
     if (groupType === 'special') {
-        // 单场限定是最强强调：琥珀黄底 + 古铜实线边 + 左侧色条，且不受发布状态覆盖
         prefixBadgeHtml = `<span class="px-1.5 py-0.5 rounded bg-[#A87C2A] text-white text-[11px] font-extrabold shrink-0">限定</span>`;
         rowTintCls = 'setlist-row-special';
     } else if (groupType === 'request' && reqInfo) {
-        // 点歌退到第二层：浅蓝底 + 中蓝描边，仅「点N」角标保留更重的颜色；
-        // 方位/网选没填就不占位（留空），要改点角标弹出设置面板
         prefixBadgeHtml = `
-            <button type="button" data-req-meta-btn="1" onclick="openRequestMetaMenu('${escapeJs(song)}', this)" title="设置方位 / 网选·现场" class="setlist-req-badge shrink-0 cursor-pointer">点${reqInfo.order}</button>
+            <button type="button" data-req-meta-btn="1" onclick="event.stopPropagation(); openRequestMetaMenu('${escapeJs(song)}', this)" title="设置方位 / 网选·现场" class="setlist-req-badge shrink-0 cursor-pointer">点${reqInfo.order}</button>
             ${reqInfo.zone ? `<span class="setlist-req-tag shrink-0" title="方位 ${escapeHtml(reqInfo.zone)}">${escapeHtml(reqInfo.zone)}</span>` : ''}
             ${reqInfo.isOnline ? `<span class="setlist-req-tag is-online shrink-0" title="网选">网</span>` : ''}
         `;
         rowTintCls = 'setlist-row-request';
     } else if (meta.isPriority) {
-        // 常规组里打了星标的曲目：淡绿填充 + 绿描边，弱于限定的琥珀黄、强于普通常规
         rowTintCls = 'setlist-row-regular-priority';
     }
 
-    // 限定（琥珀黄）/ 点歌（蓝）/ 常规星标（淡绿）是固定色层的行：
-    // 发布状态只压暗一点，底色调永不掉（星标行选的是「绿底优先」）
     if (rowTintCls === 'setlist-row-special' || rowTintCls === 'setlist-row-request' || rowTintCls === 'setlist-row-regular-priority') {
         if (isExcluded) rowTintCls += ' opacity-85';
     } else if (isExcluded) {
@@ -3194,21 +3460,18 @@ function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo 
     const hasNote = cleanNote.length > 0;
 
     const addPlusHtml = !hasNote
-        ? `<button onclick="editSetlistInlineNote('${escapeJs(song)}')" title="添加亮点或备注" class="text-[14px] font-bold text-sage-muted/75 hover:text-forest shrink-0 px-1 cursor-pointer">+</button>`
+        ? `<button type="button" onclick="event.stopPropagation(); openSongQuickCardModal('${escapeJs(showId)}', '${escapeJs(song)}')" title="添加亮点或备注" class="text-[14px] font-bold text-sage-muted/75 hover:text-forest shrink-0 px-1 cursor-pointer">+</button>`
         : '';
 
-    // 用 div 而非 button：Safari 里 <button> 上的 -webkit-line-clamp 常失效，会漏出全部行
     const noteLineHtml = hasNote
-        ? `<div onclick="editSetlistInlineNote('${escapeJs(song)}')" title="${escapeHtml(cleanNote)}" class="setlist-note-scheme8">${escapeHtml(cleanNote)}</div>`
+        ? `<div onclick="event.stopPropagation(); openSongQuickCardModal('${escapeJs(showId)}', '${escapeJs(song)}')" title="${escapeHtml(cleanNote)}" class="setlist-note-scheme8">${escapeHtml(cleanNote)}</div>`
         : '';
 
-    // 排期日期挪到右侧操作区（星标左边）：白底描边比原来的淡绿小字显眼得多
     const schDate = getSongScheduledDate(showId, song);
     const schBadgeHtml = schDate
         ? `<span class="setlist-date-badge shrink-0" title="已排期 ${escapeHtml(schDate)}">${escapeHtml(schDate)}</span>`
         : '';
 
-    // 多选态：行首多一个勾选圈，歌名不再触发改名（点整行即勾选）
     const isPicked = pickMode && setlistSelectState.songs.includes(song);
     const pickCircleHtml = pickMode
         ? `<span data-setlist-check class="setlist-pick-circle${isPicked ? ' on' : ''}">${SETLIST_CHECK_SVG}</span>`
@@ -3216,14 +3479,12 @@ function renderSingleSetlistRowHtml(showId, song, rowNumber, groupType, reqInfo 
     const nameCls = `text-[14px] font-extrabold truncate ${isExcluded ? 'line-through text-sage-muted' : 'text-sage-ink'}`;
     const songNameHtml = pickMode
         ? `<span data-setlist-name title="${escapeHtml(song)}" class="${nameCls}">${escapeHtml(song)}</span>`
-        : `<span onclick="openRenameModal('setlist', '${escapeJs(song)}')" title="${escapeHtml(song)}" class="${nameCls} cursor-pointer hover:text-forest">${escapeHtml(song)}</span>`;
+        : `<span onclick="event.stopPropagation(); openSongQuickCardModal('${escapeJs(showId)}', '${escapeJs(song)}')" title="点击弹出小卡片" class="${nameCls} cursor-pointer hover:text-forest">${escapeHtml(song)}</span>`;
 
-    // 「亮点」tab 专属：行首 ⠿ 把手，按住上下拖可手动排序；多选态不出现
     const dragHandleHtml = (showHandle && !pickMode)
         ? `<button type="button" data-hl-handle="1" title="按住上下拖动，调整「亮点」顺序" aria-label="拖动排序" class="hl-drag-handle"><svg viewBox="0 0 8 14" aria-hidden="true"><g fill="currentColor"><circle cx="2" cy="2" r="1.15"/><circle cx="6" cy="2" r="1.15"/><circle cx="2" cy="7" r="1.15"/><circle cx="6" cy="7" r="1.15"/><circle cx="2" cy="12" r="1.15"/><circle cx="6" cy="12" r="1.15"/></g></svg></button>`
         : '';
 
-    // 刚打完钩的那一行，本次渲染带上一次性动画（勾弹出 + 绿光闪一下）
     const donePopCls = (setlistDoneAnimSong === song) ? ' setlist-done-pop' : '';
 
     return `
@@ -4222,11 +4483,11 @@ async function confirmRenameSong(scope) {
 // =====================================================================
 function setCalSubMode(mode) {
     state.calSubMode = mode;
-    // 激活态只切一个类，字号 / 颜色全交给 CSS 与初始标记：
-    // 以前这里会重写整串 className（还带着旧的 px-2.5 / text-[13px]），
-    // 点一次标签就把 index.html 里 12.5px 的排版覆盖回去
     document.querySelectorAll('.cal-submode-btn').forEach(btn => {
-        btn.classList.toggle('is-active', btn.dataset.calsub === mode);
+        const active = btn.dataset.calsub === mode;
+        btn.className = active
+            ? 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs flex items-center justify-center gap-1.5 transition'
+            : 'cal-submode-btn py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink flex items-center justify-center gap-1.5 transition';
     });
 
     const tlEl = document.getElementById('cal-timeline-subview');
@@ -5545,14 +5806,13 @@ function computeSeparatedSongStats(dim, winKey) {
         list.forEach(item => {
             if (!item || !item.song) return;
             const meta = getComboMeta(item.showId, item.song);
-            // 口径与时间轴 / 月历保持一致：状态是 full/clip 就用状态，
-            // 否则看补录记录里的 logType，两者都不是才落下（以前写成
-            // `meta.status || item.logType`，而 status 永远返回 'pending'，
-            // logType 这段永远走不到，只写了 logType 的补录就被漏算了）
-            const lt = item.logType;
+            // 口径必须和时间轴 / 月历一致：状态里是已发布就用状态，
+            // 否则看补录写入的 logType，两者都没有才落回状态。
+            // （原来写 meta.status || item.logType，而 getComboMeta 永远返回 'pending'，
+            //   logType 那段是死分支，只写了补录的记录会被漏算）
             const effectiveType = (meta.status === 'full' || meta.status === 'clip')
                 ? meta.status
-                : ((lt === 'full' || lt === 'clip') ? lt : meta.status);
+                : ((item.logType === 'full' || item.logType === 'clip') ? item.logType : meta.status);
             if (effectiveType !== dim) return;
 
             countedComboKeys.add(makeComboKey(item.showId, item.song));
@@ -5567,9 +5827,9 @@ function computeSeparatedSongStats(dim, winKey) {
         });
     });
 
-    // 若 comboMeta 里已有 clip/full 状态但尚未在 schedules 中计入，补计 1 次，避免漏算。
-    // 这些记录没有任何日期字段，所以只在「全部」窗口补计——以前的写法会把很久以前的
-    // 状态硬塞进「近7天」。
+    // 若 comboMeta 里已有 clip/full 状态但尚未在 schedules 中计入，补计 1 次，避免漏算
+    // 但 comboMeta 没有日期字段：只要不是「全部」窗口就一律不补计，
+    // 否则两百天前的状态记录会被塞进「近 7 天」
     Object.entries(state.comboMeta || {}).forEach(([k, meta]) => {
         if (cutoff) return;
         if (!meta || meta.status !== dim) return;
@@ -5600,7 +5860,7 @@ function renderPublishStatsView() {
     const subEl = document.getElementById('stats-panel-sub');
     if (subEl) {
         const dimText = `仅统计「${statsDimension === 'full' ? '完整' : '片段'}」维度`;
-        // 非「全部」窗口不补计无日期的状态记录，这里说明一句，免得数字变小被当成漏算
+        // 非「全部」窗口时补计被关掉，数字会比全量小，这里把原因写在副标题里
         subEl.textContent = statsWindowKey === 'all' ? dimText : `${dimText} · 无排期日期的记录未计入`;
     }
 
