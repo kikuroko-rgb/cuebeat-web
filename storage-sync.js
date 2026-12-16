@@ -128,6 +128,7 @@ function copyToClipboard(text) {
     el.style.opacity = '0';
     document.body.appendChild(el);
     el.select();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try { document.execCommand('copy'); } catch (e) {}
     document.body.removeChild(el);
 }
@@ -151,20 +152,26 @@ function showToast(msg, type = 'info') {
     container.appendChild(toast);
     if (window.lucide) lucide.createIcons();
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     requestAnimationFrame(() => toast.classList.remove('opacity-0', '-translate-y-2'));
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setTimeout(() => {
         toast.classList.add('opacity-0', '-translate-y-2');
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         setTimeout(() => toast.remove(), 280);
     }, 2400);
 }
 
 function loadGitHubConfig() {
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         const raw = localStorage.getItem(GH_CONFIG_KEY);
         if (raw) {
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             const parsed = JSON.parse(raw);
             ghConfig = { ...ghConfig, ...parsed };
         }
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (e) {}
     syncGitHubInputsFromState();
     updateGitHubSyncBadges('idle');
@@ -187,8 +194,10 @@ function saveGitHubConfigFromInputs() {
     ghConfig.token = (document.getElementById('gh-token-input').value || '').trim();
     ghConfig.autoSync = document.getElementById('gh-autosync-checkbox').checked;
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         localStorage.setItem(GH_CONFIG_KEY, JSON.stringify(ghConfig));
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (e) {}
     updateGitHubSyncBadges('idle');
 }
@@ -302,6 +311,7 @@ function buildCurrentPayload() {
         disabledBuiltinAliases: state.disabledBuiltinAliases,
         pendingHighlights: state.pendingHighlights,
         schedules: state.schedules,
+        showNumberBase: Number(state.showNumberBase) || 1,
         focusShowIds: state.focusShowIds,
         useAllShowsPool: state.useAllShowsPool
     };
@@ -323,6 +333,7 @@ async function pushDataToGitHub(silent = false) {
         'Content-Type': 'application/json'
     };
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         let existingSha = null;
         const getRes = await fetch(`${apiUrl}?t=${Date.now()}`, { headers });
@@ -347,6 +358,7 @@ async function pushDataToGitHub(silent = false) {
         });
 
         if (!putRes.ok) {
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             const errData = await putRes.json().catch(() => ({}));
             throw new Error(errData.message || `HTTP ${putRes.status}`);
         }
@@ -356,6 +368,7 @@ async function pushDataToGitHub(silent = false) {
         updateGitHubSyncBadges('ok');
         if (!silent) showToast('已成功同步上传到 GitHub 私有仓库！', 'success');
         return true;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (err) {
         console.error('GitHub 上传失败:', err);
         updateGitHubSyncBadges('error', '上传失败');
@@ -377,6 +390,7 @@ async function pullDataFromGitHub(silent = false) {
 
     const apiUrl = `https://api.github.com/repos/${encodeURIComponent(ghConfig.owner)}/${encodeURIComponent(ghConfig.repo)}/contents/${ghConfig.path.split('/').map(encodeURIComponent).join('/')}`;
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         const res = await fetch(`${apiUrl}?t=${Date.now()}`, {
             headers: {
@@ -394,6 +408,7 @@ async function pullDataFromGitHub(silent = false) {
 
         const fileMeta = await res.json();
         const decodedStr = base64ToUtf8(fileMeta.content || '');
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         const data = JSON.parse(decodedStr);
 
         if (Array.isArray(data.baseSongs)) state.baseSongs = data.baseSongs;
@@ -411,14 +426,25 @@ async function pullDataFromGitHub(silent = false) {
         if (Array.isArray(data.disabledBuiltinAliases)) state.disabledBuiltinAliases = data.disabledBuiltinAliases;
         if (data.pendingHighlights) state.pendingHighlights = data.pendingHighlights;
         if (data.schedules) state.schedules = data.schedules;
+        state.showNumberBase = Number(data.showNumberBase) || 1;
         if (Array.isArray(data.focusShowIds)) state.focusShowIds = data.focusShowIds;
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         if (typeof data.useAllShowsPool === 'boolean') state.useAllShowsPool = data.useAllShowsPool;
 
         // 云端拉回来的历史数据也可能带重复排期，落地前先合并一次
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         if (typeof dedupeAllSchedules === 'function') {
             const mergedDupCount = dedupeAllSchedules();
             if (mergedDupCount > 0) {
+                // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
                 setTimeout(() => showToast(`已合并 ${mergedDupCount} 条重复排期`, 'info'), 500);
+            }
+        }
+        // 云端历史数据里的重复空壳场次也一并清理（幂等）
+        if (typeof pruneDuplicateShellShows === 'function') {
+            const prunedShellCount = pruneDuplicateShellShows();
+            if (prunedShellCount > 0) {
+                setTimeout(() => showToast(`已清理 ${prunedShellCount} 个重复空壳场次`, 'info'), 600);
             }
         }
 
@@ -430,6 +456,7 @@ async function pullDataFromGitHub(silent = false) {
         updateGitHubSyncBadges('ok');
         if (!silent) showToast('已从 GitHub 同步最新排期数据！', 'success');
         return true;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (err) {
         console.error('GitHub 拉取失败:', err);
         updateGitHubSyncBadges('error', '拉取失败');
@@ -441,13 +468,16 @@ async function pullDataFromGitHub(silent = false) {
 }
 
 async function saveState() {
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(buildCurrentPayload()));
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (e) {}
     updateTopHeaderStats();
 
     if (ghConfig.token && ghConfig.autoSync) {
         clearTimeout(autoSyncDebounceTimer);
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         autoSyncDebounceTimer = setTimeout(() => {
             pushDataToGitHub(true);
         }, 1500);
@@ -470,7 +500,9 @@ function importBackupJson(event) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = async (e) => {
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         try {
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             const data = JSON.parse(e.target.result);
             if (Array.isArray(data.baseSongs)) state.baseSongs = data.baseSongs;
             if (Array.isArray(data.shows)) state.shows = data.shows;
@@ -487,12 +519,15 @@ function importBackupJson(event) {
             if (Array.isArray(data.disabledBuiltinAliases)) state.disabledBuiltinAliases = data.disabledBuiltinAliases;
             if (data.pendingHighlights) state.pendingHighlights = data.pendingHighlights;
             if (data.schedules) state.schedules = data.schedules;
+        state.showNumberBase = Number(data.showNumberBase) || 1;
 
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             if (typeof dedupeAllSchedules === 'function') dedupeAllSchedules();
 
             await saveState();
             refreshAllViews();
             showToast('数据恢复成功！', 'success');
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         } catch (err) {
             showToast('备份文件格式有误', 'warning');
         }

@@ -18,6 +18,8 @@ let state = {
     pendingHighlights: {},
     schedules: {},
 
+    showNumberBase: 1,   // 编号基数：列表第 1 场的实际编号（整场依次 +1，特殊场只加小数）
+
     focusShowIds: [],
     useAllShowsPool: false,
 
@@ -51,15 +53,39 @@ let state = {
 
 let setlistDiaryDebounceTimer = null;
 
+// 本机记住上次选中的场次（仅 localStorage，不进云端 payload）
+const SHOW_SELECTION_PREF_KEY = 'cuebeat_selected_show_v1';
+
+function loadShowSelectionPref() {
+    try {
+        const raw = localStorage.getItem(SHOW_SELECTION_PREF_KEY);
+        const obj = raw ? JSON.parse(raw) : {};
+        return obj && typeof obj === 'object' ? obj : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function saveShowSelectionPref(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    try {
+        const cur = loadShowSelectionPref();
+        localStorage.setItem(SHOW_SELECTION_PREF_KEY, JSON.stringify(Object.assign({}, cur, patch)));
+    } catch (e) {}
+}
+
 async function initApp() {
     loadGitHubConfig();
 
     let saved = null;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         const raw = localStorage.getItem(LOCAL_DATA_KEY)
             || localStorage.getItem('cuebeat_scheduler_v8')
             || localStorage.getItem('cuebeat_scheduler_v7');
         if (raw) saved = JSON.parse(raw);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     } catch (e) {}
 
     if (saved && Array.isArray(saved.shows) && saved.shows.length > 0) {
@@ -78,6 +104,7 @@ async function initApp() {
         state.disabledBuiltinAliases = Array.isArray(saved.disabledBuiltinAliases) ? saved.disabledBuiltinAliases : [];
         state.pendingHighlights = saved.pendingHighlights || {};
         state.schedules = saved.schedules || {};
+        state.showNumberBase = Number(saved.showNumberBase) || 1;
         state.focusShowIds = Array.isArray(saved.focusShowIds) ? saved.focusShowIds : [];
         state.useAllShowsPool = Boolean(saved.useAllShowsPool);
     } else {
@@ -94,6 +121,13 @@ async function initApp() {
         localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(buildCurrentPayload()));
     }
 
+    // 历史重复空壳场次清理（幂等，没重复就静默）
+    const prunedShellCount = pruneDuplicateShellShows();
+    if (prunedShellCount > 0) {
+        saveState();
+        setTimeout(() => showToast(`已清理 ${prunedShellCount} 个重复空壳场次`, 'info'), 650);
+    }
+
     const validFocus = (state.focusShowIds || []).filter(id => state.shows.some(s => s.id === id));
     if (validFocus.length === 0 && state.shows.length > 0) {
         autoLockLatestStopGroup(false);
@@ -102,8 +136,11 @@ async function initApp() {
     }
 
     if (state.shows.length > 0) {
-        state.selectedSetlistShowId = state.shows[state.shows.length - 1].id;
-        state.selectedNotesShowId = state.shows[state.shows.length - 1].id;
+        const savedSelPref = loadShowSelectionPref();
+        const savedSetlistId = savedSelPref.setlistShowId && state.shows.some(s => s.id === savedSelPref.setlistShowId) ? savedSelPref.setlistShowId : '';
+        const savedNotesId = savedSelPref.notesShowId && state.shows.some(s => s.id === savedSelPref.notesShowId) ? savedSelPref.notesShowId : '';
+        state.selectedSetlistShowId = savedSetlistId || state.shows[state.shows.length - 1].id;
+        state.selectedNotesShowId = savedNotesId || state.shows[state.shows.length - 1].id;
     }
 
     state.targetScheduleDate = getTodayStr();
@@ -113,6 +150,7 @@ async function initApp() {
     const mergedDupCount = dedupeAllSchedules();
     if (mergedDupCount > 0) {
         saveState();
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         setTimeout(() => showToast(`已合并 ${mergedDupCount} 条重复排期`, 'info'), 700);
     }
 
@@ -219,6 +257,8 @@ function switchMainTab(tabName) {
         renderSetlistView();
     } else if (tabName === 'calendar') {
         renderCalendarView();
+    } else if (tabName === 'shows') {
+        renderShowsSheet();
     } else if (tabName === 'library') {
         renderLibraryViews();
     }
@@ -316,6 +356,9 @@ function quickToggleSingleShowFromPill(showId) {
     updateDrawMetrics();
 }
 
+// 顶部主推胶囊折叠态（临时 UI 状态，不持久化；false = 默认收起为最后选定那一站）
+let focusCapsulesExpanded = false;
+
 function renderFocusBannerAndInventory() {
     const scopeShows = getActiveScopeShows();
     const modeBadge = document.getElementById('focus-mode-badge');
@@ -355,7 +398,44 @@ function renderFocusBannerAndInventory() {
         let totalSum = 0;
         let remainSum = 0;
 
-        invBar.innerHTML = scopeShows.map(sh => {
+        // 折叠判定：已选场次归属多个站（leg 优先，空则站点名）或场次数量 > 12；收起时仅渲染最后选定那一站
+        const capsuleStationKeys = scopeShows.map(s => String((s && s.leg) || '').trim() || extractStopStationName(s && s.title));
+        const capsuleCanCollapse = new Set(capsuleStationKeys).size > 1 || scopeShows.length > 12;
+        const capsuleTail = scopeShows.length > 0 ? scopeShows[scopeShows.length - 1] : null;
+        const capsuleTailLeg = String((capsuleTail && capsuleTail.leg) || '').trim();
+        const capsuleShows = (!capsuleCanCollapse || focusCapsulesExpanded)
+            ? scopeShows
+            : (capsuleTailLeg
+                ? scopeShows.filter(s => String((s && s.leg) || '').trim() === capsuleTailLeg)
+                : scopeShows.slice(-6));
+
+        const capsuleToggleBtn = document.getElementById('focus-capsule-toggle-btn');
+        if (capsuleToggleBtn) {
+            if (!capsuleCanCollapse) {
+                capsuleToggleBtn.classList.add('hidden');
+            } else {
+                capsuleToggleBtn.classList.remove('hidden');
+                capsuleToggleBtn.textContent = focusCapsulesExpanded
+                    ? '仅看主推站 ▴'
+                    : `展开全部 (${scopeShows.length}场) ▾`;
+            }
+        }
+
+        // 统计口径始终按完整已选范围（不随折叠变化）
+        scopeShows.forEach(sh => {
+            const songs = getEffectiveSetlistForShow(sh.id);
+            totalSum += songs.length;
+            songs.forEach(song => {
+                const meta = getComboMeta(sh.id, song);
+                if (meta.status === 'full' || meta.status === 'insufficient') {
+                    // 已处理
+                } else if (!meta.isSnoozed) {
+                    remainSum++;
+                }
+            });
+        });
+
+        invBar.innerHTML = capsuleShows.map(sh => {
             const songs = getEffectiveSetlistForShow(sh.id);
             const total = songs.length;
             let doneCount = 0;
@@ -370,8 +450,6 @@ function renderFocusBannerAndInventory() {
                 }
             });
 
-            totalSum += total;
-            remainSum += availCount;
             const pct = total > 0 ? Math.min(100, Math.round((doneCount / total) * 100)) : 0;
             const shortName = sh.title.replace(/^\d{4}-/, '');
             const isSingleLocked = !state.useAllShowsPool && state.focusShowIds.length === 1 && state.focusShowIds[0] === sh.id;
@@ -409,6 +487,12 @@ function renderFocusBannerAndInventory() {
     }
 }
 
+// 顶部主推胶囊折叠切换（仅重绘该区域，不持久化）
+function toggleFocusCapsuleExpand() {
+    focusCapsulesExpanded = !focusCapsulesExpanded;
+    renderFocusBannerAndInventory();
+}
+
 // 排期顺序：优先级数字小的在前（1 最优先），没设优先级的排最后；
 // 同一档再看排序模式里拖出来的手动顺序 manualOrder，最后按歌名拼音首字母
 function getSchedTaskRank(task) {
@@ -439,14 +523,16 @@ function renderScheduleWorkspaceBoard() {
     const container = document.getElementById('schedule-board-list');
     const todayStr = getTodayStr();
 
+    // 今天起 14 天固定展示（无排期也显示空档卡）
     const dateSet = new Set();
     for (let i = 0; i < 14; i++) {
         dateSet.add(addDaysToDateStr(todayStr, i));
     }
-    // 过去 7 天内还有未发布任务的日期也要露出来：逾期标红 + 可长按拖到后面
-    const overdueCutoff = addDaysToDateStr(todayStr, -7);
+    // 今天之前的日期：当天还有未处理（状态仍是「未」）的任务才露出，全部处理完即隐藏
     Object.keys(state.schedules).forEach(d => {
-        if (Array.isArray(state.schedules[d]) && state.schedules[d].length > 0 && d >= overdueCutoff) {
+        const arr = state.schedules[d];
+        if (d >= todayStr || !Array.isArray(arr) || arr.length === 0) return;
+        if (arr.some(t => getComboMeta(t.showId, t.song).status === 'pending')) {
             dateSet.add(d);
         }
     });
@@ -485,7 +571,6 @@ function renderScheduleWorkspaceBoard() {
             `
             : (() => {
                 const rowsArr = [];
-                const notesArr = [];
 
                 sortSchedTasks(tasks).forEach(task => {
                     const meta = getComboMeta(task.showId, task.song);
@@ -513,6 +598,13 @@ function renderScheduleWorkspaceBoard() {
                     const schedKey = schedSelectionKey(dateStr, task.id);
                     const isPicked = schedSelectedKeys.has(schedKey);
 
+                    const inlineNoteHtml = hl ? `
+                        <div class="sched-hl-line">
+                            <i data-lucide="file-text" class="w-3 h-3"></i>
+                            <span class="min-w-0 break-words leading-snug">${escapeHtml(hl)}</span>
+                        </div>
+                    ` : '';
+
                     rowsArr.push(`
                         <div data-sched-task="${escapeHtml(task.id)}" data-sched-date="${dateStr}" data-sched-rank="${rankNum}" onclick="schedRowClick(event, '${dateStr}', '${task.id}')" class="sched-task ${rowCls}${donePopCls}${schedSelectMode ? ' sched-task-selectable' : ''}${schedSortMode ? ' sched-task-sortable' : ''}${isPicked ? ' is-picked' : ''}">
                             <div class="flex items-center justify-between gap-2">
@@ -521,7 +613,7 @@ function renderScheduleWorkspaceBoard() {
                                 <div class="min-w-0 flex-1 self-stretch cursor-pointer active:bg-[#EDF3EF] flex items-center gap-1 flex-nowrap overflow-hidden">
                                     ${rankNum ? `<span class="sched-rank-badge" title="优先级 ${rankNum}（数字越小越靠前）">${rankNum}</span>` : ''}
                                     ${isOverdue ? '<span class="sched-badge sched-badge-overdue shrink-0">逾期</span>' : ''}
-                                    <span class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[36%] min-w-0 shrink-0">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
+                                    <span data-shc-open="1" title="点开本场卡片" class="text-[11.5px] font-bold text-[#7A8A80] truncate max-w-[36%] min-w-0 shrink-0 cursor-pointer active:text-forest">${escapeHtml(task.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))}</span>
                                     <span class="flex items-center gap-[3px] min-w-0">
                                         ${catBeforeHtml}
                                         <span class="text-[13px] sm:text-[15px] font-extrabold truncate hover:underline ${isFull ? 'line-through text-[#7A8A80]' : 'text-[#143628]'}">《${escapeHtml(task.song)}》</span>
@@ -539,24 +631,12 @@ function renderScheduleWorkspaceBoard() {
                                     </div>
                                 </div>
                             </div>
+                            ${inlineNoteHtml}
                         </div>
                     `);
-
-                    if (hl) {
-                        notesArr.push(`
-                            <div class="sched-note-parallel-item">
-                                <span class="sched-note-song-tag">《${escapeHtml(task.song)}》</span>
-                                <span class="sched-note-body">${escapeHtml(hl)}</span>
-                            </div>
-                        `);
-                    }
                 });
 
-                const notesBlockHtml = notesArr.length > 0
-                    ? `<div class="sched-notes-parallel-group">${notesArr.join('')}</div>`
-                    : '';
-
-                return `<div class="flex flex-col gap-1">${rowsArr.join('')}</div>${notesBlockHtml}`;
+                return `<div class="flex flex-col gap-1">${rowsArr.join('')}</div>`;
             })()
 
         return `
@@ -642,6 +722,7 @@ function copySingleTaskSnippet(dateStr, taskId) {
 function copyUpcomingScheduleSummary() {
     const todayStr = getTodayStr();
     const dates = Object.keys(state.schedules)
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         .filter(d => d >= todayStr && state.schedules[d]?.length > 0)
         .sort((a, b) => a.localeCompare(b));
 
@@ -737,7 +818,7 @@ function syncDrawLockOptions() {
     if (state.drawMode === 'lock-show') {
         select.innerHTML = scopeShows.map(sh => {
             const globalIdx = state.shows.findIndex(s => s.id === sh.id);
-            return `<option value="${sh.id}">第 ${globalIdx + 1} 场 · ${escapeHtml(sh.title)}</option>`;
+            return `<option value="${sh.id}">${showNoText(globalIdx)} · ${escapeHtml(sh.title)}</option>`;
         }).join('');
         if (scopeShows.length && !scopeShows.some(s => s.id === state.lockedShowId)) {
             state.lockedShowId = scopeShows[0].id;
@@ -844,7 +925,7 @@ function rollInModal() {
         const randItem = pool[Math.floor(Math.random() * pool.length)];
         document.getElementById('modal-slot-main-title').textContent =
             `${randItem.showTitle} - ${formatSongWithRequestTag(randItem.showId, randItem.song)}`;
-        document.getElementById('modal-slot-sub-meta').textContent = `第 ${randItem.showIndex} 场`;
+        document.getElementById('modal-slot-sub-meta').textContent = showIndexText(randItem.showIndex);
 
         if (tick >= maxTicks) {
             clearInterval(timer);
@@ -853,6 +934,7 @@ function rollInModal() {
             renderModalDrawnContent(targetPick);
             updateDrawMetrics();
 
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             if (typeof confetti === 'function') {
                 confetti({
                     particleCount: 22,
@@ -872,7 +954,7 @@ function renderModalDrawnContent(pick) {
     document.getElementById('modal-slot-main-title').textContent =
         `${pick.showTitle} - ${formatSongWithRequestTag(pick.showId, pick.song)}`;
 
-    const subBits = [`第 ${pick.showIndex} 场`];
+    const subBits = [showIndexText(pick.showIndex)];
     if (isShowSpecialSong(pick.showId, pick.song)) {
         subBits.push('单场限定');
     } else if (reqInfo) {
@@ -1209,6 +1291,7 @@ async function removeSelectedSchedTasks() {
 
     schedUndoSnapshot = { items };
     if (schedUndoTimer) clearTimeout(schedUndoTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     schedUndoTimer = setTimeout(() => {
         schedUndoTimer = null;
         schedUndoSnapshot = null;
@@ -1368,10 +1451,12 @@ function handleSchedulePointerDown(e) {
 
     scheduleDragStart = { x: e.clientX, y: e.clientY };
     if (scheduleDragTimer) clearTimeout(scheduleDragTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     scheduleDragTimer = setTimeout(() => beginScheduleDrag(row, e.clientX, e.clientY), SCHED_LONG_PRESS_MS);
 
     // 兜底解锁：手指划出屏幕等极端情况，1.5s 后强制放行
     if (schedulePressGuardTimer) clearTimeout(schedulePressGuardTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     schedulePressGuardTimer = setTimeout(() => {
         schedulePressGuardTimer = null;
         if (!scheduleDragTimer && !scheduleDrag) releasePressLock();
@@ -1433,12 +1518,17 @@ function handleSchedulePointerMove(e) {
 }
 
 // 轻点开小卡片：从行上反查任务，不再依赖行内 onclick（click 会晚到、还会被吃掉）
-function openQuickCardForRow(row) {
+function openQuickCardForRow(row, targetEl) {
     if (!row) return;
     const dateStr = row.dataset.schedDate;
     const taskId = row.dataset.schedTask;
     const task = (state.schedules[dateStr] || []).find(t => t.id === taskId);
     if (!task) return;
+    // 点场次标题 → 场次卡片；点歌名/其余热区 → 歌曲小卡片（轻点判定都在 pointerup，互不打架）
+    if (targetEl && targetEl.closest && targetEl.closest('[data-shc-open]')) {
+        openShowQuickCardModal(task.showId);
+        return;
+    }
     openSongQuickCardModal(task.showId, task.song);
 }
 
@@ -1460,7 +1550,7 @@ async function handleSchedulePointerUp(e) {
         if (schedSelectMode) return;
 
         suppressSchedClick(450);
-        if (isTap) openQuickCardForRow(row);
+        if (isTap) openQuickCardForRow(row, e.target);
         return;
     }
 
@@ -1520,6 +1610,7 @@ function beginScheduleDrag(row, x, y) {
 
     // 浮起后重新计时：8 秒还没松手（pointerup 丢失）就强制收尾，避免 touch-action 永久残留
     if (schedulePressGuardTimer) clearTimeout(schedulePressGuardTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     schedulePressGuardTimer = setTimeout(() => {
         schedulePressGuardTimer = null;
         if (scheduleDrag) cancelScheduleDrag();
@@ -1640,8 +1731,10 @@ function startScheduleAutoScroll() {
                 updateScheduleDragGhost(scheduleDrag.lastX, scheduleDrag.lastY);
             }
         }
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         scheduleDragRaf = requestAnimationFrame(step);
     };
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     scheduleDragRaf = requestAnimationFrame(step);
 }
 
@@ -1723,7 +1816,7 @@ function updateBackfillShowPickerLabel() {
         return;
     }
     const idx = state.shows.findIndex(s => s.id === state.backfillModalShowId);
-    labelEl.textContent = idx === -1 ? '未选择场次' : `第 ${idx + 1} 场 · ${state.shows[idx].title}`;
+    labelEl.textContent = idx === -1 ? '未选择场次' : `${showNoText(idx)} · ${state.shows[idx].title}`;
 }
 
 // 场次面板：可搜索 · 主推置顶 · 底部固定「全部场次」；展开时为浮层，不挤压下方曲目列表
@@ -1762,6 +1855,7 @@ function toggleBackfillShowPanel(forceOpen) {
         const input = document.getElementById('bf-show-search-input');
         if (input) input.value = '';
         renderBackfillShowPanelList();
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         if (input) setTimeout(() => input.focus(), 30);
     } else {
         panel.classList.add('hidden');
@@ -1819,6 +1913,7 @@ function renderBackfillShowPanelList() {
             : 'w-full text-left px-2.5 py-1.5 rounded-xl border border-sage-border bg-white hover:bg-forest-mist text-[13px] font-bold text-sage-ink transition cursor-pointer flex items-center gap-1.5';
     }
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
@@ -1904,12 +1999,12 @@ function renderBackfillModalResults() {
         songs.forEach(song => {
             const songDisplay = formatSongWithRequestTag(sh.id, song);
             const label = (isAllShows
-                ? `第${idx + 1}场 ${sh.title} ${songDisplay}`
+                ? `${showNoText(idx)} ${sh.title} ${songDisplay}`
                 : songDisplay).toLowerCase();
             if (!kw || label.includes(kw)) {
                 matches.push({
                     showId: sh.id,
-                    showIndex: idx + 1,
+                    showIndex: getShowDisplayNo(idx),
                     showTitle: sh.title,
                     song,
                     songDisplay,
@@ -2005,7 +2100,7 @@ function buildBackfillRowHtml(item) {
         <button data-bf-show="${escapeHtml(item.showId)}" data-bf-song="${escapeHtml(item.song)}" onclick="toggleBackfillPick('${escapeJs(item.showId)}', '${escapeJs(item.song)}')" class="w-full text-left px-3 py-2 rounded-xl bg-sage-tint/70 hover:bg-forest-mist border border-sage-border flex items-center justify-between gap-2 transition cursor-pointer${pickedCls}">
             <div class="min-w-0">
                 <p class="text-[13px] font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(item.songDisplay)}</p>
-                <p class="text-[11.5px] text-sage-muted truncate">第 ${item.showIndex} 场</p>
+                <p class="text-[11.5px] text-sage-muted truncate">${showIndexText(item.showIndex)}</p>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
                 <span data-bf-badge class="${badge.cls}">${badge.text}</span>
@@ -2283,6 +2378,57 @@ function dedupeAllSchedules() {
     return removed;
 }
 
+// 历史脏数据清理：删除重复的「空日期空壳场次」（幂等）
+// 口径：date 非有效 YYYY-MM-DD、showId 在全库结构中零引用、title 与前序保留场次 trim 后完全相同 → 删靠后者
+function pruneDuplicateShellShows() {
+    if (!Array.isArray(state.shows) || state.shows.length < 2) return 0;
+    const isValidDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(new Date(d + 'T00:00:00').getTime());
+    // 序列化排除 state.shows 自身，检查 showId 是否仍被其它持久结构引用（含 schedules/comboMeta/songScheduleDates 等键）
+    const otherRefs = JSON.stringify({
+        schedules: state.schedules || {},
+        showOverrides: state.showOverrides || {},
+        showSpecials: state.showSpecials || {},
+        showRequests: state.showRequests || {},
+        comboMeta: state.comboMeta || {},
+        showNotes: state.showNotes || {},
+        showCasualNotes: state.showCasualNotes || {},
+        songScheduleDates: state.songScheduleDates || {},
+        highlightOrder: state.highlightOrder || {},
+        pendingHighlights: state.pendingHighlights || {},
+        focusShowIds: state.focusShowIds || []
+    });
+    const seenTitles = new Set();
+    const prunedIds = [];
+    const kept = [];
+    state.shows.forEach(sh => {
+        if (!sh || typeof sh !== 'object') { kept.push(sh); return; }
+        const t = String(sh.title || '').trim();
+        const id = String(sh.id || '');
+        const isShell = !isValidDate(String(sh.date || '').trim()) && t && id && !otherRefs.includes(id);
+        if (isShell && seenTitles.has(t)) {
+            prunedIds.push(id);
+            return;
+        }
+        if (t) seenTitles.add(t);
+        kept.push(sh);
+    });
+    if (prunedIds.length === 0) return 0;
+    state.shows = kept;
+    const prunedSet = new Set(prunedIds);
+    if (Array.isArray(state.focusShowIds)) {
+        state.focusShowIds = state.focusShowIds.filter(id => !prunedSet.has(id));
+    }
+    if (prunedSet.has(state.selectedSetlistShowId)) {
+        state.selectedSetlistShowId = state.shows.length ? state.shows[state.shows.length - 1].id : '';
+    }
+    if (prunedSet.has(state.selectedNotesShowId)) {
+        state.selectedNotesShowId = state.shows.length ? state.shows[state.shows.length - 1].id : '';
+    }
+    if (prunedSet.has(state.lockedShowId)) state.lockedShowId = '';
+    if (prunedSet.has(state.backfillModalShowId)) state.backfillModalShowId = '';
+    return prunedIds.length;
+}
+
 // =====================================================================
 // 视图 2：当日记录 / 散场速记逻辑 (Tab: notes)
 // =====================================================================
@@ -2295,7 +2441,7 @@ function renderNotesView() {
     }
 
     showSel.innerHTML = state.shows.map((sh, idx) =>
-        `<option value="${sh.id}">第 ${idx + 1} 场 · ${escapeHtml(sh.title)}</option>`
+        `<option value="${sh.id}">${showNoText(idx)} · ${escapeHtml(sh.title)}</option>`
     ).join('');
     showSel.value = state.selectedNotesShowId;
 
@@ -2309,6 +2455,7 @@ function renderNotesView() {
 
 function handleNotesShowChange() {
     state.selectedNotesShowId = document.getElementById('notes-show-select').value;
+    if (state.selectedNotesShowId) saveShowSelectionPref({ notesShowId: state.selectedNotesShowId });
     state.selectedNotesSong = '';
     renderNotesView();
 }
@@ -2318,6 +2465,7 @@ function stepNotesShow(delta) {
     if (idx === -1) return;
     const next = Math.max(0, Math.min(state.shows.length - 1, idx + delta));
     state.selectedNotesShowId = state.shows[next].id;
+    saveShowSelectionPref({ notesShowId: state.selectedNotesShowId });
     state.selectedNotesSong = '';
     renderNotesView();
 }
@@ -2445,6 +2593,7 @@ function bindNotesListLongPress(container) {
         notesLongPressFired = false;   // 每次按下先清，防止上一次的标记吞掉这次点击
         notesPressStart = { x: e.clientX, y: e.clientY };
         if (notesPressTimer) clearTimeout(notesPressTimer);
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         notesPressTimer = setTimeout(() => {
             notesPressTimer = null;
             notesLongPressFired = true;
@@ -2627,6 +2776,7 @@ let setlistCasualDebounceTimer = null;
 
 function autoSaveShowFreeformNoteDebounced() {
     clearTimeout(freeformSaveTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     freeformSaveTimer = setTimeout(() => {
         const showId = state.selectedNotesShowId;
         if (!showId) return;
@@ -2643,9 +2793,11 @@ function autoSaveShowFreeformNoteDebounced() {
 
 function autoSaveShowCasualJottingDebounced() {
     clearTimeout(casualJottingSaveTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     casualJottingSaveTimer = setTimeout(() => {
         const showId = state.selectedNotesShowId;
         if (!showId) return;
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         const text = (document.getElementById('notes-casual-jotting-textarea')?.value || '').trim();
         if (text) state.showCasualNotes[showId] = text;
         else delete state.showCasualNotes[showId];
@@ -2659,9 +2811,11 @@ function autoSaveShowCasualJottingDebounced() {
 
 function autoSaveSetlistCasualDebounced() {
     clearTimeout(setlistCasualDebounceTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setlistCasualDebounceTimer = setTimeout(async () => {
         const showId = state.selectedSetlistShowId;
         if (!showId) return;
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         const text = (document.getElementById('setlist-casual-textarea')?.value || '').trim();
         if (text) state.showCasualNotes[showId] = text;
         else delete state.showCasualNotes[showId];
@@ -2676,7 +2830,9 @@ function autoSaveSetlistCasualDebounced() {
 async function saveShowFreeformNote() {
     const showId = state.selectedNotesShowId;
     if (!showId) return;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const summaryText = (document.getElementById('notes-freeform-textarea')?.value || '').trim();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const casualText = (document.getElementById('notes-casual-jotting-textarea')?.value || '').trim();
     if (summaryText) state.showNotes[showId] = summaryText;
     else delete state.showNotes[showId];
@@ -2701,6 +2857,7 @@ function autoSaveSetlistDiaryDebounced() {
     const hint = document.getElementById('setlist-diary-saved-hint');
     if (hint) hint.textContent = '保存中...';
     clearTimeout(setlistDiaryDebounceTimer);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setlistDiaryDebounceTimer = setTimeout(async () => {
         const showId = state.selectedSetlistShowId;
         if (!showId) return;
@@ -2722,6 +2879,7 @@ function openSmartEntryModal(category = 'request') {
     renderRecentTopRequestsBar();
     document.getElementById('smart-entry-modal').classList.remove('hidden');
     lucide.createIcons();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setTimeout(() => document.getElementById('setlist-quick-request-input').focus(), 50);
 }
 
@@ -2734,15 +2892,21 @@ function setSmartEntryCategory(cat) {
     const reqBtn = document.getElementById('entry-cat-request-btn');
     const spcBtn = document.getElementById('entry-cat-special-btn');
     const hintEl = document.getElementById('smart-entry-hint-text');
+    const priWrap = document.getElementById('quick-req-priority-wrap');
+    const priCheck = document.getElementById('quick-req-priority-check');
+
+    // 星标只跟限定走：限定恒星标 → 藏起勾选框；点歌默认不带星 → 显示且不勾
+    if (priWrap) priWrap.classList.toggle('hidden', cat === 'special');
+    if (priCheck) priCheck.checked = cat === 'special';
 
     if (cat === 'special') {
         spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs transition';
         reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
-        hintEl.innerHTML = '录入<strong>单场限定曲目</strong>（将置于列表最顶端第一组），括号内容自动提取为亮点备注，空格或逗号分隔多个。';
+        hintEl.innerHTML = '录入<strong>单场限定曲目</strong>（将置于列表最顶端第一组，自动带星标），空格 / 顿号 / 逗号 / 书名号《》都是分首，括号内容自动提取为亮点备注。';
     } else {
         reqBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-coral text-white shadow-2xs transition';
         spcBtn.className = 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
-        hintEl.innerHTML = '支持空格或逗号分隔多个，例：<code class="bg-sage-tint px-1 rounded text-sage-ink">a女鞋(+意外) b绅士 意外（清唱副歌）</code>（第3首起默认网选，括号内容自动提入备注）';
+        hintEl.innerHTML = '空格 / 顿号 / 逗号 / 书名号《》都是分首，例：<code class="bg-sage-tint px-1 rounded text-sage-ink">崇拜 霸王别姬（+演员）、《我害怕》 A女鞋 顽疾</code>（括号是附加项进备注，第3首起默认网选）';
     }
 }
 
@@ -2805,13 +2969,12 @@ async function submitSmartEntryFromModal() {
             if (!state.showSpecials[showId].includes(item.song)) {
                 state.showSpecials[showId].push(item.song);
             }
-            if (item.extractedNote || defaultPriority) {
-                const prevMeta = getComboMeta(showId, item.song);
-                updateComboMeta(showId, item.song, {
-                    highlight: item.extractedNote || prevMeta.highlight,
-                    isPriority: Boolean(defaultPriority || item.extractedNote || prevMeta.isPriority)
-                });
-            }
+            // 单场限定：恒星标（最优先），不再依赖勾选框
+            const prevMeta = getComboMeta(showId, item.song);
+            updateComboMeta(showId, item.song, {
+                highlight: item.extractedNote || prevMeta.highlight,
+                isPriority: true
+            });
         });
         closeSmartEntryModal();
         await saveState();
@@ -2845,11 +3008,12 @@ async function submitSmartEntryFromModal() {
                 });
             }
 
+            // 点歌：星标只认手动勾选，括号备注只写亮点，不再顺手带星
             if (item.extractedNote || defaultPriority) {
                 const prevMeta = getComboMeta(showId, item.song);
                 updateComboMeta(showId, item.song, {
                     highlight: item.extractedNote || prevMeta.highlight,
-                    isPriority: Boolean(defaultPriority || item.extractedNote || prevMeta.isPriority)
+                    isPriority: Boolean(defaultPriority) || prevMeta.isPriority
                 });
             }
         });
@@ -3008,7 +3172,9 @@ function openSetlistNoteModal(songName) {
     const modal = document.getElementById('setlist-note-modal');
     if (modal) modal.classList.remove('hidden');
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (typeof lucide !== 'undefined') lucide.createIcons();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setTimeout(() => { if (ta && !modal.classList.contains('hidden')) ta.focus(); }, 50);
 }
 
@@ -3040,14 +3206,11 @@ async function saveSetlistNote() {
     const showId = state.selectedSetlistShowId;
     if (!ctx || !showId) { closeSetlistNoteModal(); return; }
 
-    const meta = getComboMeta(showId, ctx.song);
     const ta = document.getElementById('setlist-note-input');
     const trimmed = ((ta && ta.value) || '').trim();
 
-    updateComboMeta(showId, ctx.song, {
-        highlight: trimmed,
-        isPriority: Boolean(trimmed) || meta.isPriority
-    });
+    // 写亮点不再顺手点星标：星标只由限定录入 / 手动星标按钮决定
+    updateComboMeta(showId, ctx.song, { highlight: trimmed });
     syncTaskHighlightSnapshots(showId, ctx.song, trimmed);
 
     const songName = ctx.song;
@@ -3305,6 +3468,7 @@ function bindSetlistStatusTap() {
         clearTap();
         setlistStatusTapSong = song;
         setlistStatusTapStart = { x: e.clientX, y: e.clientY };
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         setlistStatusTapTimer = setTimeout(() => {
             setlistStatusTapTimer = null;
             setlistStatusTapFired = true;
@@ -3494,31 +3658,65 @@ async function setSongQuickCardStatus(statusKey) {
 }
 
 function getSongRecentPublishSummary(songName) {
-    let clipCnt = 0;
-    let fullCnt = 0;
-    let lastClipDate = '';
-    let lastFullDate = '';
+    const clipRecords = [];
+    const fullRecords = [];
+    const coveredShowIds = new Set();
+    const cutoff14d = addDaysToDateStr(getTodayStr(), -13);
+    let recent14dSongPub = 0;
+    let recent14dAllPub = 0;
 
-    Object.keys(state.schedules || {}).forEach(dateStr => {
+    const showShortName = sid => {
+        const s = (state.shows || []).find(x => x.id === sid);
+        return s ? s.title.replace(/^\d{4}-\d{2}-\d{2}\s*/, '') : '';
+    };
+
+    Object.keys(state.schedules || {}).sort((a, b) => b.localeCompare(a)).forEach(dateStr => {
         const list = state.schedules[dateStr] || [];
         list.forEach(item => {
-            if (!item || item.song !== songName) return;
+            if (!item || !item.song) return;
             const meta = getComboMeta(item.showId, item.song);
             const lt = item.logType;
             const st = (meta.status === 'full' || meta.status === 'clip')
                 ? meta.status
                 : ((lt === 'full' || lt === 'clip') ? lt : meta.status);
-            if (st === 'clip') {
-                clipCnt++;
-                if (!lastClipDate || dateStr > lastClipDate) lastClipDate = dateStr;
-            } else if (st === 'full') {
-                fullCnt++;
-                if (!lastFullDate || dateStr > lastFullDate) lastFullDate = dateStr;
+            if (st !== 'clip' && st !== 'full') return;
+
+            if (dateStr >= cutoff14d) {
+                recent14dAllPub++;
+                if (item.song === songName) recent14dSongPub++;
             }
+
+            if (item.song !== songName) return;
+            coveredShowIds.add(item.showId);
+            const rec = { date: dateStr, showShort: showShortName(item.showId) };
+            if (st === 'clip') clipRecords.push(rec);
+            else if (st === 'full') fullRecords.push(rec);
         });
     });
 
-    return { clipCnt, fullCnt, lastClipDate, lastFullDate };
+    // 兜底补入仅在歌单标过已发但未走排期日历的历史场次
+    (state.shows || []).forEach(sh => {
+        const m = getComboMeta(sh.id, songName);
+        if (m.status === 'clip' || m.status === 'full') {
+            coveredShowIds.add(sh.id);
+        }
+    });
+
+    const recentRatePct = recent14dAllPub > 0
+        ? Math.round((recent14dSongPub / recent14dAllPub) * 100)
+        : 0;
+
+    return {
+        clipCnt: clipRecords.length,
+        fullCnt: fullRecords.length,
+        clipRecords,
+        fullRecords,
+        recent14dSongPub,
+        recent14dAllPub,
+        recentRatePct,
+        coveredShowsCount: coveredShowIds.size,
+        totalShowsCount: (state.shows || []).length
+    };
 }
 
 function openSongQuickCardModal(showId, song) {
@@ -3533,6 +3731,7 @@ function openSongQuickCardModal(showId, song) {
 
     const titleEl = document.getElementById('sqc-song-title');
     const showEl = document.getElementById('sqc-show-title');
+    const rateEl = document.getElementById('sqc-publish-rate-badge');
     const sumEl = document.getElementById('sqc-publish-summary');
     const detEl = document.getElementById('sqc-publish-detail');
     const starBtn = document.getElementById('sqc-star-btn');
@@ -3541,29 +3740,38 @@ function openSongQuickCardModal(showId, song) {
     if (titleEl) titleEl.textContent = `《${song}》`;
     if (showEl) {
         showEl.textContent = shObj
-            ? `第 ${shIdx + 1} 场 · ${shObj.title}`
+            ? `${showNoText(shIdx)} · ${shObj.title}`
             : '场次曲目';
+    }
+
+    if (rateEl) {
+        rateEl.textContent = `近14天发布率 ${pub.recentRatePct}%`;
+        rateEl.className = pub.recentRatePct >= 20
+            ? 'px-1.5 py-0.5 rounded-md bg-coral-soft border border-coral/30 font-mono text-[11px] font-extrabold text-coral'
+            : 'px-1.5 py-0.5 rounded-md bg-white border border-sage-border font-mono text-[11px] font-extrabold text-forest';
     }
 
     const totalPub = pub.clipCnt + pub.fullCnt;
     if (sumEl) {
         if (totalPub === 0) {
-            sumEl.textContent = '近期未发';
+            sumEl.textContent = '全库未发';
             sumEl.className = 'font-mono font-bold text-sage-muted';
         } else {
-            sumEl.textContent = `共发 ${totalPub} 次`;
+            sumEl.textContent = `全库共 ${totalPub} 次`;
             sumEl.className = 'font-mono font-extrabold text-forest';
         }
     }
 
     if (detEl) {
-        const clipPart = pub.clipCnt > 0
-            ? `片段 ${pub.clipCnt} 次${pub.lastClipDate ? `（最近 ${pub.lastClipDate.slice(5)}）` : ''}`
-            : '片段 0 次';
-        const fullPart = pub.fullCnt > 0
-            ? `完整 ${pub.fullCnt} 次${pub.lastFullDate ? `（最近 ${pub.lastFullDate.slice(5)}）` : ''}`
-            : '完整 0 次';
-        detEl.textContent = `${clipPart} · ${fullPart}`;
+        const fmtList = arr => arr.map(r => `${r.date.slice(5)}${r.showShort ? `(${escapeHtml(r.showShort)})` : ''}`).join('、');
+        const clipLine = pub.clipRecords.length > 0
+            ? `<div><span class="font-bold text-sky-700">✂ 片段(${pub.clipRecords.length}次)：</span><span class="font-mono">${fmtList(pub.clipRecords)}</span></div>`
+            : `<div class="text-sage-muted font-mono">✂ 片段：暂无发布日期记录</div>`;
+        const fullLine = pub.fullRecords.length > 0
+            ? `<div><span class="font-bold text-emeraldok">✓ 完整(${pub.fullRecords.length}次)：</span><span class="font-mono">${fmtList(pub.fullRecords)}</span></div>`
+            : `<div class="text-sage-muted font-mono">✓ 完整：暂无发布日期记录</div>`;
+        const balanceLine = `<div class="text-[11px] text-sage-muted font-mono pt-0.5 border-t border-sage-border/60">近14天占全站 ${pub.recent14dSongPub}/${pub.recent14dAllPub} 条 · 已发覆盖 ${pub.coveredShowsCount}/${pub.totalShowsCount} 场</div>`;
+        detEl.innerHTML = clipLine + fullLine + balanceLine;
     }
 
     if (starBtn) {
@@ -3580,6 +3788,7 @@ function openSongQuickCardModal(showId, song) {
     }
 
     syncSongQuickCardRankKeys(meta);
+    syncSongQuickCardTags(showId, song);
 
     // 排期日期：已排就显示 MM/DD + 相对说法，未排就写「未排期」
     const todayStr = getTodayStr();
@@ -3618,7 +3827,9 @@ function openSongQuickCardModal(showId, song) {
 
     const modal = document.getElementById('song-quick-card-modal');
     if (modal) modal.classList.remove('hidden');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (typeof lucide !== 'undefined') lucide.createIcons();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setTimeout(() => { if (noteInp) noteInp.focus(); }, 40);
 }
 
@@ -3626,6 +3837,158 @@ function closeSongQuickCardModal() {
     const modal = document.getElementById('song-quick-card-modal');
     if (modal) modal.classList.add('hidden');
     activeQuickCardContext = { showId: '', song: '' };
+}
+
+// =====================================================================
+// 场次小卡片：每场一张（发布进度 / 排期与发布 / 分类统计 / 本场日记）
+// 编号走 getShowDisplayNo；点遮罩不关，与歌卡同一规矩
+// =====================================================================
+let activeShowCardShowId = '';
+
+function openShowQuickCardModal(showId) {
+    if (!showId) return;
+    const idx = (state.shows || []).findIndex(s => s.id === showId);
+    if (idx === -1) return;
+    if (setlistSelectState.active || schedSelectMode) return;
+
+    activeShowCardShowId = showId;
+    const sh = state.shows[idx];
+
+    const titleEl = document.getElementById('shc-show-title');
+    const subEl = document.getElementById('shc-show-sub');
+    const progEl = document.getElementById('shc-progress');
+    const barEl = document.getElementById('shc-progress-bar');
+    const statEl = document.getElementById('shc-status-detail');
+    const schedSumEl = document.getElementById('shc-sched-sum');
+    const schedDetEl = document.getElementById('shc-sched-detail');
+    const catEl = document.getElementById('shc-cat-line');
+    const noteInp = document.getElementById('shc-note-input');
+
+    if (titleEl) titleEl.textContent = sh.title || '--';
+
+    // 本场歌单统计（限定 + 点歌 + 常规）
+    const { specials, requests, regular } = getGroupedSetlistForShow(showId);
+    const songs = [...specials, ...requests.map(r => r.song), ...regular];
+    const cnt = { full: 0, clip: 0, insufficient: 0, pending: 0 };
+    let starCnt = 0;
+    let noteCnt = 0;
+    songs.forEach(s => {
+        const m = getComboMeta(showId, s);
+        if (cnt[m.status] !== undefined) cnt[m.status] += 1; else cnt.pending += 1;
+        if (m.isPriority) starCnt += 1;
+        if ((m.highlight || '').trim()) noteCnt += 1;
+    });
+    const publishedCnt = cnt.full + cnt.clip;
+
+    if (subEl) subEl.textContent = `本场歌单 ${songs.length} 首${getShowWeight(sh) < 1 ? ' · 特殊场' : ''}`;
+    if (progEl) {
+        progEl.textContent = songs.length ? `${publishedCnt}/${songs.length}` : '空场';
+        progEl.className = songs.length && publishedCnt > 0
+            ? 'font-mono font-extrabold text-forest'
+            : 'font-mono font-bold text-sage-muted';
+    }
+    if (barEl) barEl.style.width = songs.length ? `${Math.round((publishedCnt / songs.length) * 100)}%` : '0%';
+    if (statEl) statEl.textContent = `整曲 ${cnt.full} · 片段 ${cnt.clip} · 缺失 ${cnt.insufficient} · 未发 ${cnt.pending}`;
+
+    // 排期与发布：遍历排期表过滤本场
+    let schedCnt = 0, schedClip = 0, schedFull = 0;
+    Object.keys(state.schedules || {}).forEach(dateStr => {
+        (state.schedules[dateStr] || []).forEach(it => {
+            if (!it || it.showId !== showId) return;
+            schedCnt += 1;
+            const m = getComboMeta(showId, it.song || '');
+            const lt = it.logType;
+            const st = (m.status === 'full' || m.status === 'clip')
+                ? m.status
+                : ((lt === 'full' || lt === 'clip') ? lt : m.status);
+            if (st === 'clip') schedClip += 1;
+            else if (st === 'full') schedFull += 1;
+        });
+    });
+    if (schedSumEl) {
+        schedSumEl.textContent = `共排 ${schedCnt} 次`;
+        schedSumEl.className = schedCnt > 0 ? 'font-mono font-extrabold text-forest' : 'font-mono font-bold text-sage-muted';
+    }
+    if (schedDetEl) schedDetEl.textContent = `片段 ${schedClip} · 完整 ${schedFull}`;
+
+    if (catEl) catEl.textContent = `限定 ${specials.length} · 点歌 ${requests.length}（网选 ${requests.filter(r => r.isOnline).length}）· 星标 ${starCnt} · 亮点 ${noteCnt}`;
+    if (noteInp) noteInp.value = state.showNotes[showId] || '';
+
+    const modal = document.getElementById('show-quick-card-modal');
+    if (modal) modal.classList.remove('hidden');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    setTimeout(() => { if (noteInp) noteInp.focus(); }, 40);
+}
+
+function closeShowQuickCardModal() {
+    const modal = document.getElementById('show-quick-card-modal');
+    if (modal) modal.classList.add('hidden');
+    activeShowCardShowId = '';
+}
+
+async function saveShowQuickCardNote() {
+    const showId = activeShowCardShowId;
+    if (!showId) return;
+    const ta = document.getElementById('shc-note-input');
+    const text = ((ta && ta.value) || '').trim();
+    if (text) state.showNotes[showId] = text;
+    else delete state.showNotes[showId];
+    await saveState();
+    closeShowQuickCardModal();
+    renderSetlistView();
+    renderNotesSavedHighlightsList();
+    showToast(text ? '已保存本场日记' : '已清空本场日记', 'success');
+}
+
+function jumpShowQuickCardSetlist() {
+    if (!activeShowCardShowId) return;
+    state.selectedSetlistShowId = activeShowCardShowId;
+    saveShowSelectionPref({ setlistShowId: activeShowCardShowId });
+    closeShowQuickCardModal();
+    switchMainTab('setlist');
+}
+
+// 小卡片标题行分类徽标：限定 / 点歌N / 网选·现场（可点切）/ 常规
+// 口径统一走 getSongSetlistCategory()，从歌单页、排期板、亮点列表打开都一样
+function syncSongQuickCardTags(showId, song) {
+    const wrap = document.getElementById('sqc-song-tags');
+    if (!wrap) return;
+    const tag = (cls, text, title) =>
+        `<span class="sqc-tag ${cls}"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</span>`;
+
+    const cat = getSongSetlistCategory(showId, song);
+    const bits = [];
+    if (cat.type === 'special') {
+        bits.push(tag('sqc-tag-special', '限定', '单场限定（最优先，自动带星标）'));
+    } else if (cat.type === 'request' && cat.reqInfo) {
+        bits.push(tag(
+            'sqc-tag-req',
+            `点歌${cat.reqInfo.order}`,
+            `第 ${cat.reqInfo.order} 首点歌${cat.reqInfo.zone ? ` · ${cat.reqInfo.zone} 区` : ''}`
+        ));
+        const online = Boolean(cat.reqInfo.isOnline);
+        bits.push(`<button type="button" onclick="toggleSongQuickCardOnline()" title="${online ? '当前是网选，点一下改成现场点歌' : '当前是现场点歌，点一下改成网选'}" aria-pressed="${online ? 'true' : 'false'}" class="sqc-tag sqc-tag-mode${online ? ' is-online' : ''}">${online ? '网选' : '现场'}</button>`);
+    } else if (cat.type === 'regular') {
+        bits.push(tag('sqc-tag-regular', '常规', '本场常规歌单'));
+    }
+    wrap.innerHTML = bits.join('');
+}
+
+// 网选 ⇄ 现场：第 3 首起默认网选，但常有意外，就地改并立刻回写本场点歌表
+// 坑：必须用卡片自己的 showId，不能复用 setSetlistRequestOnline（写死 selectedSetlistShowId）
+async function toggleSongQuickCardOnline() {
+    const { showId, song } = activeQuickCardContext;
+    if (!showId || !song) return;
+    const info = getShowRequestInfo(showId, song);
+    if (!info) return;
+    info.isOnline = !info.isOnline;
+    await saveState();
+    syncSongQuickCardTags(showId, song);
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    showToast(`《${song}》已改为${info.isOnline ? '网选' : '现场点歌'}`, 'success');
 }
 
 // 优先级 1-5：只决定排期板里的先后，不碰 status / isPriority 星标
@@ -3673,12 +4036,9 @@ async function saveSongQuickCardNote() {
     if (!showId || !song) return;
     const noteInp = document.getElementById('sqc-note-input');
     const trimmed = ((noteInp && noteInp.value) || '').trim();
-    const prev = getComboMeta(showId, song);
 
-    updateComboMeta(showId, song, {
-        highlight: trimmed,
-        isPriority: Boolean(trimmed) || prev.isPriority
-    });
+    // 同上：备注只是备注，不再自动点星标（已有星标原样保留）
+    updateComboMeta(showId, song, { highlight: trimmed });
     syncTaskHighlightSnapshots(showId, song, trimmed);
 
     await saveState();
@@ -3797,7 +4157,7 @@ function renderSetlistView() {
     }
 
     select.innerHTML = state.shows.map((sh, idx) =>
-        `<option value="${sh.id}">第 ${idx + 1} 场 · ${escapeHtml(sh.title)}</option>`
+        `<option value="${sh.id}">${showNoText(idx)} · ${escapeHtml(sh.title)}</option>`
     ).join('');
     select.value = state.selectedSetlistShowId;
 
@@ -3813,6 +4173,7 @@ function renderSetlistView() {
     syncCasualRedDots();
 
     const { specials, requests, regular } = getGroupedSetlistForShow(showId);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const hasCustom = Boolean(state.showOverrides[showId]?.customList) || specials.length > 0 || requests.length > 0;
     const resetBtn = document.getElementById('setlist-reset-override-btn');
     if (resetBtn) resetBtn.classList.toggle('hidden', !hasCustom);
@@ -3856,13 +4217,29 @@ function renderSetlistView() {
     }
 
     const activeFilter = window.__setlistActiveFilterTab || '全部';
+    const inlineKw = ((document.getElementById('setlist-inline-search') || {}).value || '').trim().toLowerCase();
 
     // 「全部」tab 才显示本场亮点总结卡片（原先置顶在曲目明细之上，现在收进 summary 里）
     const summaryBlock = document.getElementById('setlist-summary-block');
-    if (summaryBlock) summaryBlock.classList.toggle('hidden', activeFilter !== '全部');
+    if (summaryBlock) summaryBlock.classList.toggle('hidden', activeFilter !== '全部' || Boolean(inlineKw));
 
     if (total === 0) {
         listEl.innerHTML = `<div class="py-6 text-center text-[13px] text-sage-muted bg-sage-tint/60 rounded-xl">本场暂无曲目</div>`;
+        return;
+    }
+
+    if (inlineKw) {
+        const kwMatched = allSongs.filter(s => {
+            const hl = (getComboMeta(showId, s).highlight || '').toLowerCase();
+            return s.toLowerCase().includes(inlineKw) || hl.includes(inlineKw) || formatSongWithRequestTag(showId, s).toLowerCase().includes(inlineKw);
+        });
+        if (kwMatched.length === 0) {
+            listEl.innerHTML = `<div class="py-5 text-center text-[12.5px] text-sage-muted">本场未搜到包含「${escapeHtml(inlineKw)}」的曲目</div>`;
+        } else {
+            const fRows = kwMatched.map((s, i) => renderSingleSetlistRowHtml(showId, s, i + 1, detectSetlistGroupForSong(showId, s), getShowRequestInfo(showId, s), setlistSelectState.active, false));
+            listEl.innerHTML = `<div class="setlist-two-col-grid"><div class="setlist-col-column">${fRows.filter((_, idx) => idx % 2 === 0).join('')}</div><div class="setlist-col-column">${fRows.filter((_, idx) => idx % 2 === 1).join('')}</div></div>`;
+        }
+        lucide.createIcons();
         return;
     }
 
@@ -3873,16 +4250,14 @@ function renderSetlistView() {
     let seq = 1;
 
     function buildTwoColumnSetlistHtml(itemsHtmlArray) {
-        const leftHtml = [];
-        const rightHtml = [];
-        itemsHtmlArray.forEach((htmlStr, idx) => {
-            if (idx % 2 === 0) leftHtml.push(htmlStr);
-            else rightHtml.push(htmlStr);
-        });
+        const mid = Math.ceil(itemsHtmlArray.length / 2);
+        const leftHtml = itemsHtmlArray.slice(0, mid);
+        const rightHtml = itemsHtmlArray.slice(mid);
         return `
             <div class="setlist-two-col-grid">
                 <div class="setlist-col-column">${leftHtml.join('')}</div>
-                <div class="setlist-col-column">${rightHtml.join('')}</div>
+                ${rightHtml.length ? '<div class="setlist-col-divider" aria-hidden="true"></div>' : ''}
+                ${rightHtml.length ? `<div class="setlist-col-column">${rightHtml.join('')}</div>` : ''}
             </div>
         `;
     }
@@ -4025,6 +4400,7 @@ function bindHighlightDrag() {
             if (Math.hypot(e.clientX - hlDragCtx.startX, e.clientY - hlDragCtx.startY) < 6) return;
             hlDragCtx.moved = true;
             if (hlDragCtx.rowEl) hlDragCtx.rowEl.classList.add('hl-dragging');
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             try { if (navigator.vibrate) navigator.vibrate(8); } catch (err) {}
         }
         e.preventDefault();
@@ -4089,9 +4465,11 @@ function getSongScheduledDate(showId, songName) {
 
 function setSongScheduledDate(showId, songName, dateStr) {
     if (!showId || !songName) return;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (!state.songScheduleDates || typeof state.songScheduleDates !== 'object') {
         state.songScheduleDates = {};
     }
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (!state.songScheduleDates[showId] || typeof state.songScheduleDates[showId] !== 'object') {
         state.songScheduleDates[showId] = {};
     }
@@ -4152,6 +4530,7 @@ function bindSetlistLongPress() {
         if (!song) return;
         clearPress();
         setlistPressStart = { x: e.clientX, y: e.clientY };
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         setlistPressTimer = setTimeout(() => {
             setlistPressTimer = null;
             const showId = state.selectedSetlistShowId;
@@ -4199,7 +4578,9 @@ function enterSetlistSelectMode(showId, song) {
     setlistSelectState.showId = showId;
     setlistSelectState.songs = song ? [song] : [];
     closeSetlistScheduleModal();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         try { navigator.vibrate(15); } catch (e) { /* 震动失败不影响流程 */ }
     }
     renderSetlistView();
@@ -4290,6 +4671,7 @@ function openSetlistScheduleModal() {
     setlistScheduleCursor = new Date();
     renderSetlistScheduleCalendar();
     modal.classList.remove('hidden');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
@@ -4463,6 +4845,7 @@ async function clearSetlistCasualJotting() {
 
 function handleSetlistShowChange() {
     state.selectedSetlistShowId = document.getElementById('setlist-show-select').value;
+    if (state.selectedSetlistShowId) saveShowSelectionPref({ setlistShowId: state.selectedSetlistShowId });
     renderSetlistView();
 }
 
@@ -4471,6 +4854,7 @@ function stepSelectedShow(delta) {
     if (idx === -1) return;
     const next = Math.max(0, Math.min(state.shows.length - 1, idx + delta));
     state.selectedSetlistShowId = state.shows[next].id;
+    saveShowSelectionPref({ setlistShowId: state.selectedSetlistShowId });
     renderSetlistView();
 }
 
@@ -4612,6 +4996,7 @@ function computeBaseRegularList(showId) {
     const saved = state.showOverrides[showId];
     delete state.showOverrides[showId];
     let base = [];
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     try {
         base = getBaseRegularSetlistForShow(showId);
     } finally {
@@ -4739,6 +5124,7 @@ async function confirmRenameSong(scope) {
         } else {
             const baseIdx = state.baseSongs.indexOf(oldName);
             if (baseIdx !== -1) state.baseSongs[baseIdx] = newName;
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             if (state.showOverrides[state.selectedSetlistShowId]?.customList) {
                 const pos = state.showOverrides[state.selectedSetlistShowId].customList.indexOf(oldName);
                 if (pos !== -1) state.showOverrides[state.selectedSetlistShowId].customList[pos] = newName;
@@ -4805,6 +5191,26 @@ function renderCalendarView() {
     else renderPublishStatsView();
 }
 
+let tlSelectedRef = { dateStr: '', taskId: '' };
+
+function selectTimelineCapsule(dateStr, taskId, showId, song) {
+    tlSelectedRef = { dateStr, taskId };
+    if (window.innerWidth < 900) {
+        openSongQuickCardModal(showId, song);
+        return;
+    }
+    renderPublishTimelineView();
+}
+
+function cycleTimelineCapsuleStatus(ev, dateStr, taskId) {
+    if (ev) ev.stopPropagation();
+    const task = (state.schedules[dateStr] || []).find(t => t.id === taskId);
+    if (!task) return;
+    const cur = getComboMeta(task.showId, task.song).status;
+    const next = cur === 'pending' ? 'clip' : (cur === 'clip' ? 'full' : 'pending');
+    setScheduleTaskComboStatus(dateStr, taskId, next);
+}
+
 function renderPublishTimelineView() {
     const container = document.getElementById('timeline-cards-container');
     const todayStr = getTodayStr();
@@ -4815,7 +5221,9 @@ function renderPublishTimelineView() {
     if (!allDates.includes(todayStr)) allDates.unshift(todayStr);
 
     let matchedDays = 0;
-    let html = '';
+    let nodesHtml = '';
+    let firstVisibleItem = null;
+    let activeItem = null;
 
     allDates.forEach(dateStr => {
         const logs = state.schedules[dateStr] || [];
@@ -4830,97 +5238,129 @@ function renderPublishTimelineView() {
         if (dateStr !== todayStr && filteredLogs.length === 0) return;
         if (filteredLogs.length > 0) matchedDays++;
 
+        filteredLogs.forEach(it => {
+            if (!firstVisibleItem) firstVisibleItem = { dateStr, task: it };
+            if (tlSelectedRef.dateStr === dateStr && tlSelectedRef.taskId === it.id) {
+                activeItem = { dateStr, task: it };
+            }
+        });
+
         const wk = getWeekdayLabel(dateStr);
         const isFuture = dateStr > todayStr;
         const isToday = dateStr === todayStr;
+        const hasDone = filteredLogs.some(it => {
+            const st = getComboMeta(it.showId, it.song).status;
+            return st === 'full' || st === 'clip' || it.logType === 'full' || it.logType === 'clip';
+        });
 
-        const headerTag = isToday
-            ? '<span class="px-2 py-0.5 rounded-full bg-coral text-white text-[11.5px] font-extrabold">今天</span>'
-            : isFuture
-                ? '<span class="px-2 py-0.5 rounded-full bg-forest-mist text-forest text-[11.5px] font-extrabold">未来排期</span>'
-                : '<span class="px-2 py-0.5 rounded-full bg-sage-tint text-sage-muted text-[11.5px] font-bold">历史记录</span>';
+        const dotCls = isToday ? 'is-today' : (hasDone ? 'is-done' : '');
+        const headBadge = isToday
+            ? '<span class="px-1.5 py-0.2 rounded-full bg-coral text-white text-[10.5px] font-extrabold">今天</span>'
+            : (isFuture ? '<span class="text-[11px] font-bold text-forest">未来排期</span>' : '');
 
-        const itemsHtml = filteredLogs.length === 0
-            ? `
-                <div class="py-2.5 px-3 rounded-xl bg-sage-tint/70 border border-dashed border-sage-border flex items-center justify-between gap-2 text-[13px] text-sage-muted">
-                    <span>今天还没有安排或发布记录</span>
-                    <button onclick="openBackfillModalForDate('${todayStr}')" class="px-2.5 py-1 rounded-full bg-coral text-white text-[13px] font-bold">+ 补录/排期</button>
-                </div>
-            `
-            : filteredLogs.map(item => {
+        const capsulesHtml = filteredLogs.length === 0
+            ? `<button type="button" onclick="openBackfillModalForDate('${todayStr}')" class="px-3 py-1 rounded-full bg-sage-tint/70 hover:bg-forest-mist border border-dashed border-sage-border text-[12px] text-sage-muted hover:text-forest transition cursor-pointer">+ 安排今日发布</button>`
+            : `<div class="flex flex-wrap gap-2">${filteredLogs.map(item => {
                 const meta = getComboMeta(item.showId, item.song);
                 const isFull = meta.status === 'full';
                 const isClip = meta.status === 'clip';
                 const hl = resolveTaskHighlight(item.showId, item.song, item.highlightSnapshot);
-                const songDisplay = formatSongWithRequestTag(item.showId, item.song);
+                const shortShow = item.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, '');
+                const isSelected = activeItem && activeItem.dateStr === dateStr && activeItem.task.id === item.id;
 
-                const statusPill = isFull
-                    ? '<span class="px-2 py-0.2 rounded-full bg-emeraldok text-white text-[11.5px] font-extrabold shrink-0">✓ 已整曲</span>'
-                    : isClip
-                        ? '<span class="px-2 py-0.2 rounded-full bg-sky-600 text-white text-[11.5px] font-extrabold shrink-0">✂ 已片段</span>'
-                        : isFuture
-                            ? '<span class="px-2 py-0.2 rounded-full bg-coral-soft text-coral text-[11.5px] font-extrabold shrink-0">计划排期</span>'
-                            : '<span class="px-2 py-0.2 rounded-full bg-amberwarm-soft text-amberwarm-dark text-[11.5px] font-extrabold shrink-0">待发布</span>';
+                const dotClass = isFull ? 'is-full' : (isClip ? 'is-clip' : '');
+                const dotText = isFull ? '✓' : (isClip ? '片' : '');
 
                 return `
-                    <div class="px-3 py-2 rounded-xl border transition flex flex-col gap-1.5 ${
-                        isFull
-                            ? 'bg-emeraldok-soft/55 border-emeraldok/25'
-                            : isClip
-                                ? 'bg-sky-50/70 border-sky-200'
-                                : 'bg-sage-tint/75 border-sage-border'
-                    }">
-                        <div class="flex items-center justify-between gap-2">
-                            <div class="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
-                                ${statusPill}
-                                <span class="text-[13px] sm:text-[15px] font-extrabold text-sage-ink truncate">${escapeHtml(item.showTitle)} - ${escapeHtml(songDisplay)}</span>
-                            </div>
-
-                            <div class="flex items-center gap-1 shrink-0">
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'clip')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isClip ? 'bg-sky-600 text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-sky-400'}">
-                                    片段
-                                </button>
-                                <button onclick="setScheduleTaskComboStatus('${dateStr}', '${item.id}', 'full')" class="px-2 py-0.5 rounded-full text-[11.5px] font-bold transition ${isFull ? 'bg-emeraldok text-white' : 'bg-white text-sage-muted border border-sage-border hover:border-emeraldok'}">
-                                    整曲
-                                </button>
-                                <button onclick="removeScheduleTask('${dateStr}', '${item.id}')" class="p-1 rounded-full hover:bg-white text-sage-muted hover:text-coral transition">
-                                    <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-                                </button>
-                            </div>
-                        </div>
-
-                        ${hl ? `
-                            <div class="text-[13px] text-amberwarm-dark bg-amberwarm-soft/90 px-2 py-0.5 rounded-lg flex items-center gap-1">
-                                <i data-lucide="flame" class="w-3 h-3 shrink-0 text-coral"></i>
-                                <span class="truncate">${escapeHtml(hl)}</span>
-                            </div>
-                        ` : ''}
+                    <div onclick="selectTimelineCapsule('${dateStr}', '${item.id}', '${escapeJs(item.showId)}', '${escapeJs(item.song)}')" class="tl-capsule${isSelected ? ' is-active' : ''}">
+                        <button type="button" onclick="cycleTimelineCapsuleStatus(event, '${dateStr}', '${item.id}')" title="点击切换状态（待发 → 片段 → 整曲）" class="tl-status-dot-btn ${dotClass}">${dotText}</button>
+                        <span class="text-[11.5px] font-semibold text-sage-muted shrink-0">${escapeHtml(shortShow)}</span>
+                        <span class="text-[13px] font-extrabold text-sage-ink truncate">${escapeHtml(item.song)}</span>${hl ? '<span class="w-1.5 h-1.5 rounded-full bg-coral shrink-0" title="有亮点备注"></span>' : ''}
                     </div>
                 `;
-            }).join('');
+            }).join('')}</div>`;
 
-        html += `
-            <div class="bg-white rounded-2xl p-3.5 border border-sage-border shadow-soft flex flex-col gap-2">
-                <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-sage-border/80">
-                    <div class="flex items-center gap-2">
-                        <span class="font-mono text-[13px] sm:text-[15px] font-extrabold text-sage-ink">${dateStr}</span>
-                        <span class="text-[13px] font-bold text-sage-muted">${wk}</span>
-                        ${headerTag}
-                    </div>
-                    <button onclick="openBackfillModalForDate('${dateStr}')" class="px-2.5 py-0.5 rounded-full bg-sage-tint hover:bg-forest hover:text-white text-forest text-[13px] font-bold flex items-center gap-1 transition">
-                        <i data-lucide="plus" class="w-3 h-3"></i>
-                        <span>补充/排期</span>
-                    </button>
+        nodesHtml += `
+            <div class="tl-node-row">
+                <div class="tl-date-col">
+                    <div class="font-mono text-[13.5px] font-extrabold ${isToday ? 'text-coral' : 'text-sage-ink'} leading-tight">${dateStr.slice(5)}</div>
+                    <div class="text-[11px] font-semibold text-sage-muted mt-0.5">${wk}</div>
                 </div>
-                <div class="flex flex-col gap-1.5">
-                    ${itemsHtml}
+                <div class="tl-axis-col">
+                    <span class="tl-axis-dot ${dotCls}"></span>
+                    <span class="tl-axis-line"></span>
+                </div>
+                <div class="tl-body-col flex flex-col gap-1.5">
+                    <div class="flex items-center justify-between gap-2 min-h-[20px]">
+                        <div class="flex items-center gap-1.5">${headBadge}</div>
+                        <button type="button" onclick="openBackfillModalForDate('${dateStr}')" title="在该日期补充或排期" class="w-5 h-5 rounded-full hover:bg-sage-tint text-sage-muted hover:text-forest inline-flex items-center justify-center transition cursor-pointer">
+                            <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+                        </button>
+                    </div>
+                    ${capsulesHtml}
                 </div>
             </div>
         `;
     });
 
+    if (!activeItem && firstVisibleItem) {
+        activeItem = firstVisibleItem;
+        tlSelectedRef = { dateStr: firstVisibleItem.dateStr, taskId: firstVisibleItem.task.id };
+    }
+
     document.getElementById('timeline-summary-badge').textContent = `共 ${matchedDays} 天有记录`;
-    container.innerHTML = html || `<div class="flex-1 bg-white rounded-2xl p-6 text-center text-[13px] text-sage-muted border border-sage-border">暂无符合筛选条件的记录</div>`;
+
+    if (!nodesHtml) {
+        container.innerHTML = `<div class="tl-linear-board py-8 text-center text-[13px] text-sage-muted">暂无符合筛选条件的记录</div>`;
+        return;
+    }
+
+    let detailPaneHtml = '';
+    if (activeItem) {
+        const { dateStr: dStr, task } = activeItem;
+        const meta = getComboMeta(task.showId, task.song);
+        const pub = getSongRecentPublishSummary(task.song);
+        const hl = resolveTaskHighlight(task.showId, task.song, task.highlightSnapshot);
+        const fmtRecs = arr => arr.map(r => `${r.date.slice(5)}${r.showShort ? `(${escapeHtml(r.showShort)})` : ''}`).join('、');
+
+        detailPaneHtml = `
+            <aside class="tl-detail-pane">
+                <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                        <h3 class="text-[16px] font-extrabold text-sage-ink truncate">《${escapeHtml(task.song)}》</h3>
+                        <p class="text-[12px] text-sage-muted mt-0.5 truncate">${escapeHtml(task.showTitle)} · ${dStr}</p>
+                    </div>
+                    <button type="button" onclick="openSongQuickCardModal('${escapeJs(task.showId)}', '${escapeJs(task.song)}')" class="px-2.5 py-1 rounded-full bg-sage-tint hover:bg-forest hover:text-white text-forest text-[11.5px] font-bold shrink-0 transition cursor-pointer">编辑卡片</button>
+                </div>
+
+                <div class="flex items-center gap-1.5 pt-1">
+                    <button type="button" onclick="setScheduleTaskComboStatus('${dStr}', '${task.id}', 'pending')" class="flex-1 py-1.5 rounded-xl text-[12px] font-bold border transition cursor-pointer ${meta.status === 'pending' ? 'bg-coral text-white border-coral' : 'bg-sage-tint/70 text-sage-muted border-sage-border hover:text-sage-ink'}">待发</button>
+                    <button type="button" onclick="setScheduleTaskComboStatus('${dStr}', '${task.id}', 'clip')" class="flex-1 py-1.5 rounded-xl text-[12px] font-bold border transition cursor-pointer ${meta.status === 'clip' ? 'bg-sky-600 text-white border-sky-600' : 'bg-sage-tint/70 text-sage-muted border-sage-border hover:text-sage-ink'}">已片段</button>
+                    <button type="button" onclick="setScheduleTaskComboStatus('${dStr}', '${task.id}', 'full')" class="flex-1 py-1.5 rounded-xl text-[12px] font-bold border transition cursor-pointer ${meta.status === 'full' ? 'bg-emeraldok text-white border-emeraldok' : 'bg-sage-tint/70 text-sage-muted border-sage-border hover:text-sage-ink'}">已整曲</button>
+                    <button type="button" onclick="removeScheduleTask('${dStr}', '${task.id}')" title="移除此条记录" class="px-2.5 py-1.5 rounded-xl bg-sage-tint/70 hover:bg-rose-50 text-sage-muted hover:text-coral border border-sage-border text-[12px] font-bold transition cursor-pointer">移除</button>
+                </div>
+
+                ${hl ? `<div class="px-3 py-2 rounded-xl bg-[#FAF8F2] border border-[#EDE6D6] text-[12px] text-[#5C554B]">💡 ${escapeHtml(hl)}</div>` : ''}
+
+                <div class="rounded-xl bg-sage-tint/65 border border-sage-border/80 p-3 flex flex-col gap-1.5 text-[12px]">
+                    <div class="flex items-center justify-between">
+                        <span class="font-bold text-sage-muted">跨场次发布履历</span>
+                        <span class="font-mono font-extrabold text-forest">近14天发布率 ${pub.recentRatePct}%</span>
+                    </div>
+                    <div><span class="font-bold text-sky-700">✂ 片段(${pub.clipCnt}次)：</span><span class="font-mono text-[11.5px]">${pub.clipRecords.length ? fmtRecs(pub.clipRecords) : '暂无'}</span></div>
+                    <div><span class="font-bold text-emeraldok">✓ 完整(${pub.fullCnt}次)：</span><span class="font-mono text-[11.5px]">${pub.fullRecords.length ? fmtRecs(pub.fullRecords) : '暂无'}</span></div>
+                    <div class="text-[11px] text-sage-muted font-mono pt-1 border-t border-sage-border/60">已发覆盖 ${pub.coveredShowsCount}/${pub.totalShowsCount} 场</div>
+                </div>
+            </aside>
+        `;
+    }
+
+    container.innerHTML = `
+        <div class="tl-split-layout">
+            <div class="tl-linear-board">${nodesHtml}</div>
+            ${detailPaneHtml}
+        </div>
+    `;
     lucide.createIcons();
 }
 
@@ -5142,16 +5582,35 @@ async function deleteBaseSong(idx) {
     renderLibraryViews();
 }
 
+// 场次权重档位：1=整场；0.5=半场（显示上一整场+权重，不推整数）；0=未演（不占号）
+const SHOW_WEIGHT_OPTS = [
+    { v: 1,    label: '整场' },
+    { v: 0.5,  label: '半场' },
+    { v: 0,    label: '未演' }
+];
+
 function renderShowsList() {
     document.getElementById('lib-shows-count').textContent = state.shows.length;
+    const baseInp = document.getElementById('show-number-base-input');
+    if (baseInp && document.activeElement !== baseInp) baseInp.value = Number(state.showNumberBase) || 1;
     const listEl = document.getElementById('lib-shows-list');
-    listEl.innerHTML = state.shows.map((sh, idx) => `
+    listEl.innerHTML = state.shows.map((sh, idx) => {
+        const w = getShowWeight(sh);
+        const opts = SHOW_WEIGHT_OPTS.map(o =>
+            `<option value="${o.v}"${Number(w) === o.v ? ' selected' : ''}>${o.label}</option>`
+        ).join('');
+        return `
         <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-sage-tint/70 border border-sage-border">
             <div class="flex items-center gap-2 min-w-0">
-                <span class="px-2 py-0.5 rounded-lg bg-forest text-white font-mono font-bold text-[11.5px] shrink-0">第 ${idx + 1} 场</span>
+                <span class="px-2 py-0.5 rounded-lg ${w >= 1 ? 'bg-forest' : 'bg-[#7A8A80]'} text-white font-mono font-bold text-[11.5px] shrink-0">${showNoText(idx)}</span>
                 <span class="text-[13px] sm:text-[15px] font-bold text-sage-ink truncate">${escapeHtml(sh.title)}</span>
             </div>
             <div class="flex items-center gap-1 shrink-0">
+                <select onchange="setShowWeight(${idx}, this.value)" title="这一场按几场计（未演 = 不占编号）" class="px-1 py-0.5 rounded-lg bg-white border border-sage-border text-[11.5px] font-bold text-sage-ink cursor-pointer">
+                    ${opts}
+                </select>
+                <button onclick="openShowEditModal(${idx})" title="编辑巡演属性" class="px-2 py-0.5 rounded-lg bg-white text-forest text-[11.5px] font-bold border border-sage-border hover:bg-forest hover:text-white transition">编辑</button>
+                <button onclick="openShowQuickCardModal('${sh.id}')" title="打开本场卡片" class="px-2 py-0.5 rounded-lg bg-white text-forest text-[11.5px] font-bold border border-sage-border hover:bg-forest hover:text-white transition">卡片</button>
                 <button onclick="jumpToShowSetlist('${sh.id}')" class="px-2 py-0.5 rounded-lg bg-white text-forest text-[11.5px] font-bold border border-sage-border hover:bg-forest hover:text-white transition">
                     看歌单
                 </button>
@@ -5166,7 +5625,1198 @@ function renderShowsList() {
                 </button>
             </div>
         </div>
+    `;
+    }).join('');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+// 改某场的计场权重：编号立刻全表重算
+async function setShowWeight(idx, val) {
+    const w = Number(val);
+    if (!Number.isFinite(w) || w < 0 || w > 1) { renderShowsList(); return; }
+    state.shows[idx].weight = w;
+    await saveState();
+    renderShowsList();
+    renderLibraryViews();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    showToast(w >= 1 ? '已按整场计' : (w <= 0 ? '已标记为未演（不占编号）' : `本场按 ${w} 场计，后续编号已重算`), 'success');
+}
+
+// 编号基数：列表第 1 场的实际编号
+async function setShowNumberBase(val) {
+    const n = Math.floor(Number(val));
+    if (!Number.isFinite(n) || n < 1) { renderShowsList(); return; }
+    state.showNumberBase = n;
+    await saveState();
+    renderShowsList();
+    renderLibraryViews();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    showToast(`列表第 1 场 = 第 ${n} 场，全部编号已重算`, 'success');
+}
+
+// =====================================================================
+// 巡演场次总览（百场剪辑 sheet）
+// shows[i] 新字段：date / city / venue / theme(主题及服装) / leg(站数) /
+// cancelReason(未演原因)——随 shows 整包自动持久化
+// =====================================================================
+const SHEET_MILESTONES = [50, 100, 150, 200];
+const CUT_ARC_TAGS = ['高燃', '泪目', '转折', '互动', '收官'];
+let sheetFilter = 'all';
+let sheetImportMode = 'paste';
+let sheetImportParsed = null;
+
+async function saveShowWorkMetaFields() {
+    const sh = state.shows.find(s => s.id === activeWorkPageShowId);
+    if (!sh) return;
+    const val = id => ((document.getElementById(id) || {}).value || '').trim();
+    const nextOutfits = {};
+    ['P1', 'P2', 'P3', 'P4', 'P5'].forEach(p => {
+        const v = val(`sw-outfit-${p.toLowerCase()}`);
+        if (v) nextOutfits[p] = v;
+    });
+    sh.outfits = nextOutfits;
+    sh.encore0717 = val('sw-encore-0717');
+    sh.stylist = val('sw-stylist-input');
+    sh.stageNote = val('sw-stagenote-input');
+    sh.specialNote = val('sw-specialnote-input');
+    const newLegNote = val('sw-legnote-input');
+    if (sh.leg) {
+        state.shows.forEach(item => {
+            if (item.leg === sh.leg) {
+                if (newLegNote) item.legNote = newLegNote;
+                else delete item.legNote;
+            }
+        });
+    } else {
+        sh.legNote = newLegNote;
+    }
+    await saveState();
+    renderShowWorkPage();
+    renderShowsSheet();
+    showToast('本场造型与特殊点已保存', 'success');
+}
+
+async function toggleWorkPageCutTag(tag) {
+    const sh = state.shows.find(s => s.id === activeWorkPageShowId);
+    if (!sh) return;
+    if (!Array.isArray(sh.cutTags)) sh.cutTags = [];
+    const i = sh.cutTags.indexOf(tag);
+    if (i >= 0) sh.cutTags.splice(i, 1);
+    else sh.cutTags.push(tag);
+    await saveState();
+    renderShowWorkPage();
+    renderShowsSheet();
+}
+
+function jumpToLegChapter(legIdx) {
+    const el = document.getElementById(`sheet-leg-sec-${legIdx}`);
+    if (!el) return;
+    // 无 window.scrollTo 环境降级为 scrollIntoView
+    if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') {
+        if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+    }
+    // 跳转偏移：避开吸顶 header 与吸顶站次标尺条，再留 10px 呼吸间距
+    const header = document.querySelector('header');
+    const bar = document.getElementById('shows-leg-ruler-bar');
+    const headerH = header ? (header.offsetHeight || 0) : 0;
+    const barH = bar ? (bar.offsetHeight || 0) : 0;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const currentY = (typeof window.scrollY === 'number' ? window.scrollY : (window.pageYOffset || 0));
+    const elTop = rect ? rect.top + currentY : (el.offsetTop || 0);
+    const targetY = Math.max(0, elTop - headerH - barH - 10);
+    window.scrollTo({ top: targetY, behavior: 'smooth' });
+}
+
+// 单场发布统计（与场次卡片同口径：限定 + 点歌 + 常规）
+function computeShowSheetStats(showId) {
+    const { specials, requests, regular } = getGroupedSetlistForShow(showId);
+    const songs = [...specials, ...requests.map(r => r.song), ...regular];
+    const cnt = { full: 0, clip: 0, insufficient: 0, pending: 0 };
+    let starCnt = 0, noteCnt = 0;
+    songs.forEach(s => {
+        const m = getComboMeta(showId, s);
+        if (cnt[m.status] !== undefined) cnt[m.status] += 1; else cnt.pending += 1;
+        if (m.isPriority) starCnt += 1;
+        if ((m.highlight || '').trim()) noteCnt += 1;
+    });
+    return { songs: songs.length, full: cnt.full, clip: cnt.clip, insufficient: cnt.insufficient, pending: cnt.pending, published: cnt.full + cnt.clip, starCnt, noteCnt };
+}
+
+function setSheetFilter(f) {
+    sheetFilter = f;
+    document.querySelectorAll('.sheet-filter-pill').forEach(btn => {
+        const on = btn.dataset.sheetFilter === f;
+        btn.className = on
+            ? 'sheet-filter-pill px-2.5 py-1 rounded-full text-[12px] font-extrabold bg-forest text-white cursor-pointer'
+            : 'sheet-filter-pill px-2.5 py-1 rounded-full text-[12px] font-bold bg-sage-tint text-sage-muted hover:text-sage-ink cursor-pointer';
+    });
+    renderShowsSheet();
+}
+
+// ---------------- 场次工作页（全屏小 Notion） ----------------
+
+let activeWorkPageShowId = '';
+
+// 点行进场次工作页：全屏小 Notion（元信息 + 进度 + 亮点/随笔 + 排期流水 + 曲目清单）
+function openShowWorkPage(showId) {
+    if (!showId || !state.shows.some(s => s.id === showId)) return;
+    if (setlistSelectState.active || schedSelectMode) return;
+    activeWorkPageShowId = showId;
+    renderShowWorkPage();
+    const modal = document.getElementById('show-work-modal');
+    if (modal) {
+        modal.classList.remove('hidden');
+        modal.scrollTop = 0;
+    }
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function closeShowWorkPage() {
+    const modal = document.getElementById('show-work-modal');
+    if (modal) modal.classList.add('hidden');
+    activeWorkPageShowId = '';
+}
+
+function stepShowWorkPage(delta) {
+    if (!activeWorkPageShowId) return;
+    const idx = state.shows.findIndex(s => s.id === activeWorkPageShowId);
+    if (idx === -1) return;
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= state.shows.length) return;
+    activeWorkPageShowId = state.shows[nextIdx].id;
+    renderShowWorkPage();
+    const modal = document.getElementById('show-work-modal');
+    if (modal) modal.scrollTop = 0;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+(function bindShowWorkPageSwipeAndKeys() {
+    let startX = 0, startY = 0, tracking = false;
+    document.addEventListener('touchstart', (e) => {
+        const modal = document.getElementById('show-work-modal');
+        if (!modal || modal.classList.contains('hidden') || !e.touches || e.touches.length !== 1) return;
+        const tag = (e.target && e.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+        tracking = true;
+    }, { passive: true });
+
+    document.addEventListener('touchend', (e) => {
+        if (!tracking) return;
+        tracking = false;
+        const modal = document.getElementById('show-work-modal');
+        if (!modal || modal.classList.contains('hidden') || !e.changedTouches || !e.changedTouches.length) return;
+        const dx = e.changedTouches[0].clientX - startX;
+        const dy = e.changedTouches[0].clientY - startY;
+        if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            stepShowWorkPage(dx < 0 ? 1 : -1);
+        }
+    }, { passive: true });
+
+    document.addEventListener('keydown', (e) => {
+        const modal = document.getElementById('show-work-modal');
+        if (!modal || modal.classList.contains('hidden')) return;
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (e.key === 'ArrowLeft') { e.preventDefault(); stepShowWorkPage(-1); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); stepShowWorkPage(1); }
+    });
+})();
+
+function renderShowWorkPage() {
+    const showId = activeWorkPageShowId;
+    if (!showId) return;
+    const idx = state.shows.findIndex(s => s.id === showId);
+    if (idx === -1) { closeShowWorkPage(); return; }
+    const sh = state.shows[idx];
+    const st = computeShowSheetStats(showId);
+    const cancelled = getShowWeight(sh) <= 0;
+
+    const prevShow = idx > 0 ? state.shows[idx - 1] : null;
+    const nextShow = idx < state.shows.length - 1 ? state.shows[idx + 1] : null;
+    const prevBtn = document.getElementById('sw-prev-btn');
+    if (prevBtn) {
+        prevBtn.disabled = !prevShow;
+        const prevShort = prevShow ? String(prevShow.title || '').replace(/^(\d{4}-\d{2}-\d{2}|\d{6})\s*/, '') : '';
+        prevBtn.innerHTML = `<span>← ${prevShort ? escapeHtml(prevShort) : '上一场'}</span>`;
+    }
+    const nextBtn = document.getElementById('sw-next-btn');
+    if (nextBtn) {
+        nextBtn.disabled = !nextShow;
+        const nextShort = nextShow ? String(nextShow.title || '').replace(/^(\d{4}-\d{2}-\d{2}|\d{6})\s*/, '') : '';
+        nextBtn.innerHTML = `<span>${nextShort ? escapeHtml(nextShort) : '下一场'} →</span>`;
+    }
+
+    const noPill = document.getElementById('sw-no-pill');
+    if (noPill) noPill.textContent = showNoText(idx);
+    const titleEl = document.getElementById('sw-title');
+    if (titleEl) titleEl.textContent = sh.title || '--';
+
+    // 元信息行：日期 / 城市·场馆 / 站数 / 未演原因
+    const metaEl = document.getElementById('sw-meta-line');
+    if (metaEl) {
+        const bits = [];
+        if (sh.date) bits.push(`<span class="font-mono">${escapeHtml(sh.date)}</span>`);
+        if (sh.city || sh.venue) bits.push(`<span>${escapeHtml([sh.city, sh.venue].filter(Boolean).join(' · '))}</span>`);
+        if (sh.leg) bits.push(`<span>${escapeHtml(sh.leg)}</span>`);
+        if (cancelled && sh.cancelReason) bits.push(`<span class="text-[#8C3B42] font-bold">未演 · ${escapeHtml(sh.cancelReason)}</span>`);
+        metaEl.innerHTML = bits.join('') || '<span>暂无巡演属性</span>';
+    }
+
+    // 填充工作页造型与特殊点输入框（空值自动回显延续造型，新换造型高亮强调色）
+    const curShowIdx = state.shows.findIndex(x => x.id === sh.id);
+    const out = sh.outfits || {};
+    const baseInputCls = 'bg-sage-tint border border-sage-border rounded-lg px-2 py-1 text-[12px] font-bold text-sage-ink placeholder:text-sage-muted/85 focus:outline-none focus:bg-white focus:border-forest transition-colors';
+    const partChangedCls = 'bg-[#F6E7B6]/75 border border-[#C89B3C] rounded-lg px-2 py-1 text-[12px] font-extrabold text-[#6E4B0E] placeholder:text-sage-muted/85 focus:outline-none focus:border-[#9A721E] transition-colors';
+    const encoreChangedCls = 'bg-[#E0F2F1] border border-[#35978F] rounded-lg px-2 py-1 text-[12px] font-extrabold text-[#114B47] placeholder:text-sage-muted/85 focus:outline-none focus:border-[#1D6F68] transition-colors';
+    ['P1', 'P2', 'P3', 'P4', 'P5'].forEach(p => {
+        const el = document.getElementById(`sw-outfit-${p.toLowerCase()}`);
+        if (!el) return;
+        let inherited = '';
+        for (let i = curShowIdx - 1; i >= 0; i--) {
+            const prevVal = ((state.shows[i].outfits || {})[p] || '').trim();
+            if (prevVal) { inherited = prevVal; break; }
+        }
+        el.placeholder = inherited || '暂无记录';
+        if (document.activeElement !== el) {
+            el.value = out[p] || '';
+        }
+        el.className = (el.value || '').trim() ? partChangedCls : baseInputCls;
+        el.oninput = () => {
+            el.className = (el.value || '').trim() ? partChangedCls : baseInputCls;
+        };
+    });
+    const encEl = document.getElementById('sw-encore-0717');
+    if (encEl) {
+        let prevEncore = '';
+        for (let i = curShowIdx - 1; i >= 0; i--) {
+            const v = (state.shows[i].encore0717 || '').trim();
+            if (v) { prevEncore = v; break; }
+        }
+        encEl.placeholder = prevEncore || '如：长披风';
+        if (document.activeElement !== encEl) {
+            encEl.value = sh.encore0717 || '';
+        }
+        const updateEncStyle = () => {
+            const curVal = (encEl.value || '').trim();
+            const isNew = Boolean(curVal) && curVal !== prevEncore;
+            encEl.className = isNew ? encoreChangedCls : baseInputCls;
+        };
+        updateEncStyle();
+        encEl.oninput = updateEncStyle;
+    }
+    const styEl = document.getElementById('sw-stylist-input');
+    if (styEl && document.activeElement !== styEl) styEl.value = sh.stylist || '';
+    const stgEl = document.getElementById('sw-stagenote-input');
+    if (stgEl && document.activeElement !== stgEl) stgEl.value = sh.stageNote || '';
+    const legNoteEl = document.getElementById('sw-legnote-input');
+    if (legNoteEl && document.activeElement !== legNoteEl) {
+        const sameLegNote = sh.legNote || (state.shows.find(x => x.leg === sh.leg && x.legNote)?.legNote || '');
+        legNoteEl.value = sameLegNote;
+    }
+    const spNoteEl = document.getElementById('sw-specialnote-input');
+    if (spNoteEl && document.activeElement !== spNoteEl) spNoteEl.value = sh.specialNote || '';
+
+    const tagsRow = document.getElementById('sw-cut-tags-row');
+    if (tagsRow) {
+        const activeTags = Array.isArray(sh.cutTags) ? sh.cutTags : [];
+        tagsRow.innerHTML = `<span class="text-[11px] font-bold text-sage-muted mr-0.5">叙事篇章：</span>` +
+            CUT_ARC_TAGS.map(tag => {
+                const on = activeTags.includes(tag);
+                return `<button type="button" onclick="toggleWorkPageCutTag('${escapeJs(tag)}')" class="px-2 py-0.5 rounded-full text-[11px] font-extrabold border transition cursor-pointer ${on ? 'bg-forest text-white border-forest' : 'bg-white text-sage-muted border-sage-border hover:text-sage-ink'}">${escapeHtml(tag)}</button>`;
+            }).join('');
+    }
+
+    // 三段进度条：整 / 片 / 缺（未发不上色，剩余留白）
+    const total = st.songs || 0;
+    const pct = n => total ? Math.round((n / total) * 100) : 0;
+    const barFull = document.getElementById('sw-bar-full');
+    const barClip = document.getElementById('sw-bar-clip');
+    const barInsuff = document.getElementById('sw-bar-insuff');
+    if (barFull) barFull.style.width = pct(st.full) + '%';
+    if (barClip) barClip.style.width = pct(st.clip) + '%';
+    if (barInsuff) barInsuff.style.width = pct(st.insufficient) + '%';
+    const progEl = document.getElementById('sw-progress-text');
+    if (progEl) progEl.textContent = total ? `${st.published}/${total}` : '空场';
+    const countsEl = document.getElementById('sw-counts-row');
+    if (countsEl) {
+        countsEl.innerHTML = [
+            `<span class="text-[#1D4735] font-extrabold">整曲 ${st.full}</span>`,
+            `<span class="text-[#2B5B75]">片段 ${st.clip}</span>`,
+            `<span class="text-[#8C3B42]">缺失 ${st.insufficient}</span>`,
+            `<span class="text-[#3A4D43]">未发 ${st.pending}</span>`,
+            `<span>星标 ${st.starCnt} · 亮点 ${st.noteCnt}</span>`
+        ].join('');
+    }
+
+    // 亮点总结 / 散场随笔
+    const noteTa = document.getElementById('sw-note-input');
+    if (noteTa && document.activeElement !== noteTa) noteTa.value = state.showNotes[showId] || '';
+    const rawTa = document.getElementById('sw-raw-input');
+    if (rawTa && document.activeElement !== rawTa) rawTa.value = state.showCasualNotes[showId] || '';
+
+    renderWorkSchedList(showId);
+    renderWorkNotedPanel(showId);
+    renderWorkSongsList();
+}
+
+// 亮点面板：只列有备注或星标的歌（工作页曲目清单上方的独立面板），点行开歌曲小卡片
+function renderWorkNotedPanel(showId) {
+    const panel = document.getElementById('sw-noted-panel');
+    const listEl = document.getElementById('sw-noted-list');
+    const cntEl = document.getElementById('sw-noted-count');
+    if (!panel || !listEl) return;
+    const noted = getWorkSongRows(showId).filter(r => {
+        const m = getComboMeta(showId, r.song);
+        return m.isPriority || (m.highlight || '').trim();
+    });
+    if (cntEl) cntEl.textContent = `${noted.length} 首`;
+    if (!noted.length) {
+        panel.classList.add('hidden');
+        listEl.innerHTML = '';
+        return;
+    }
+    panel.classList.remove('hidden');
+    const chipCls = { full: 'sheet-chip sheet-chip-full', clip: 'sheet-chip sheet-chip-clip', insufficient: 'sheet-chip sheet-chip-insufficient', pending: 'sheet-chip sheet-chip-pending' };
+    const chipTxt = { full: '整曲', clip: '片段', insufficient: '缺失', pending: '未发' };
+    listEl.innerHTML = noted.map(r => {
+        const m = getComboMeta(showId, r.song);
+        const hl = (m.highlight || '').trim();
+        return `
+        <button type="button" data-sw-song="${escapeHtml(r.song)}" onclick="openSongQuickCardModal('${showId}', this.dataset.swSong)" class="sw-noted-row w-full text-left flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#FBF6EA] border border-[#EAD9B4] cursor-pointer hover:border-[#D9BC7E] transition">
+            <span class="text-[12.5px] font-extrabold text-sage-ink shrink-0">${escapeHtml(r.song)}</span>
+            ${m.isPriority ? '<i data-lucide="star" class="w-3.5 h-3.5 text-[#D97706] fill-current shrink-0"></i>' : ''}
+            ${hl ? `<span class="text-[11.5px] text-sage-muted truncate min-w-0 flex-1">💡 ${escapeHtml(hl)}</span>` : '<span class="flex-1 min-w-0"></span>'}
+            <span class="${chipCls[m.status] || chipCls.pending} shrink-0">${chipTxt[m.status] || '未发'}</span>
+        </button>
+    `;
+    }).join('');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+// 曲目清单统一行序：限定 > 点歌 > 常规（亮点面板与主清单共用）
+function getWorkSongRows(showId) {
+    const { specials, requests, regular } = getGroupedSetlistForShow(showId);
+    return [
+        ...specials.map(s => ({ song: s, group: '限定' })),
+        ...requests.map(r => ({ song: r.song, group: `点歌${r.order}` })),
+        ...regular.map(s => ({ song: s, group: '' }))
+    ];
+}
+
+// 排期与发布流水：遍历排期表过滤本场
+function renderWorkSchedList(showId) {
+    const listEl = document.getElementById('sw-sched-list');
+    const cntEl = document.getElementById('sw-sched-count');
+    if (!listEl) return;
+    const items = [];
+    Object.keys(state.schedules || {}).sort().forEach(dateStr => {
+        (state.schedules[dateStr] || []).forEach(it => {
+            if (!it || it.showId !== showId) return;
+            const m = getComboMeta(showId, it.song || '');
+            const lt = it.logType;
+            const status = (m.status === 'full' || m.status === 'clip') ? m.status
+                : ((lt === 'full' || lt === 'clip') ? lt : m.status);
+            items.push({ dateStr, song: it.song || '--', status });
+        });
+    });
+    if (cntEl) cntEl.textContent = `${items.length} 条`;
+    if (!items.length) {
+        listEl.innerHTML = `<p class="text-[12px] text-sage-muted px-1">本场还没有排期记录。去「排期工作台」把这首歌排上日程吧。</p>`;
+        return;
+    }
+    const chipCls = { full: 'sheet-chip sheet-chip-full', clip: 'sheet-chip sheet-chip-clip', insufficient: 'sheet-chip sheet-chip-insufficient', pending: 'sheet-chip sheet-chip-pending' };
+    const chipTxt = { full: '整曲', clip: '片段', insufficient: '缺失', pending: '未发' };
+    listEl.innerHTML = items.map(it => `
+        <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-sage-tint/70 border border-sage-border">
+            <span class="font-mono text-[11.5px] font-bold text-sage-muted shrink-0">${escapeHtml(it.dateStr)}</span>
+            <span class="text-[12.5px] font-bold text-sage-ink truncate min-w-0 flex-1">${escapeHtml(it.song)}</span>
+            <span class="${chipCls[it.status] || chipCls.pending}">${chipTxt[it.status] || '未发'}</span>
+        </div>
     `).join('');
+}
+
+// 曲目清单：全部平铺一行一首（歌名+红点 + 组别 + 星标 + 状态键），点歌名开歌曲小卡片改备注
+function renderWorkSongsList() {
+    const listEl = document.getElementById('sw-songs-list');
+    if (!listEl) return;
+    const showId = activeWorkPageShowId;
+    if (!showId) return;
+    const rows = getWorkSongRows(showId);
+    const STATUS_KEYS = [
+        { key: 'pending', label: '未发', cls: 'is-on-pending' },
+        { key: 'insufficient', label: '缺失', cls: 'is-on-insufficient' },
+        { key: 'clip', label: '片段', cls: 'is-on-clip' },
+        { key: 'full', label: '整曲已发', cls: 'is-on-full' }
+    ];
+    listEl.innerHTML = rows.map(r => {
+        const m = getComboMeta(showId, r.song);
+        const keys = STATUS_KEYS.map(k =>
+            `<button type="button" onclick="setWorkPageStatus('${showId}', this.closest('[data-sw-song]').dataset.swSong, '${k.key}')" class="sqc-status-key${m.status === k.key ? ' ' + k.cls : ''}">${k.label}</button>`
+        ).join('');
+        const hasNote = Boolean((m.highlight || '').trim());
+        return `
+        <div data-sw-song="${escapeHtml(r.song)}" class="sw-song-row flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5 rounded-xl border border-sage-border bg-sage-tint/50">
+            <button type="button" onclick="openSongQuickCardModal('${showId}', this.closest('[data-sw-song]').dataset.swSong)" title="开歌曲小卡片（备注 / 详情）" class="flex items-center gap-1.5 min-w-0 max-w-full cursor-pointer hover:text-forest active:text-forest transition">
+                <span class="text-[13px] font-extrabold text-sage-ink truncate min-w-0">${escapeHtml(r.song)}</span>
+                ${hasNote ? '<span class="sw-note-dot" title="有亮点备注"></span>' : ''}
+            </button>
+            ${r.group ? `<span class="text-[10.5px] font-bold text-sage-muted bg-white border border-sage-border rounded px-1.5 py-px shrink-0">${escapeHtml(r.group)}</span>` : ''}
+            <button type="button" onclick="toggleWorkPageStar('${showId}', this.closest('[data-sw-song]').dataset.swSong)" title="星标开关" class="shrink-0 p-1 rounded-lg transition ${m.isPriority ? 'text-[#D97706]' : 'text-sage-muted/50 hover:text-sage-muted'}">
+                <i data-lucide="star" class="w-4 h-4 ${m.isPriority ? 'fill-current' : ''}"></i>
+            </button>
+            <div class="sw-song-keys">${keys}</div>
+        </div>
+    `;
+    }).join('');
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+// 行内改状态：语义与 setSongQuickCardStatus 一致（点当前档不做事），但不重开快卡，原地刷新
+async function setWorkPageStatus(showId, song, statusKey) {
+    if (!showId || !song || !statusKey) return;
+    const meta = getComboMeta(showId, song);
+    if (meta.status === statusKey) return;
+
+    updateComboMeta(showId, song, { status: statusKey, snoozeUntil: null });
+    const logType = statusKey === 'full' ? 'full' : (statusKey === 'clip' ? 'clip' : 'planned');
+    Object.keys(state.schedules || {}).forEach(d => {
+        (state.schedules[d] || []).forEach(t => {
+            if (t && t.showId === showId && t.song === song) t.logType = logType;
+        });
+    });
+
+    await saveState();
+    renderWorkSongsList();
+    renderShowWorkPage();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    renderFocusBannerAndInventory();
+    updateDrawMetrics();
+    renderShowsSheet();
+
+    const label = (SETLIST_STATUS_OPTIONS.find(o => o.key === statusKey) || {}).title || statusKey;
+    showToast(`《${song}》已标为「${label}」`, 'success');
+}
+
+async function toggleWorkPageStar(showId, song) {
+    if (!showId || !song) return;
+    const prev = getComboMeta(showId, song);
+    const nextStar = !prev.isPriority;
+    updateComboMeta(showId, song, { isPriority: nextStar });
+    await saveState();
+    renderWorkSongsList();
+    renderShowWorkPage();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    updateDrawMetrics();
+    renderShowsSheet();
+    showToast(nextStar ? `已为《${song}》加上星标` : `已取消《${song}》星标`, 'success');
+}
+
+// 亮点总结（showNotes）+ 散场随笔（showCasualNotes）一起保存，两处与当日记录/歌单页同源
+async function saveShowWorkNotes() {
+    const showId = activeWorkPageShowId;
+    if (!showId) return;
+    const noteTa = document.getElementById('sw-note-input');
+    const rawTa = document.getElementById('sw-raw-input');
+    const noteText = ((noteTa && noteTa.value) || '').trim();
+    const rawText = ((rawTa && rawTa.value) || '').trim();
+
+    if (noteText) state.showNotes[showId] = noteText; else delete state.showNotes[showId];
+    if (rawText) state.showCasualNotes[showId] = rawText; else delete state.showCasualNotes[showId];
+
+    // 其他页正在显示同一场的话，文本框跟着同步
+    if (state.selectedSetlistShowId === showId) {
+        const a = document.getElementById('setlist-diary-textarea');
+        const b = document.getElementById('setlist-casual-textarea');
+        if (a && document.activeElement !== a) a.value = noteText;
+        if (b && document.activeElement !== b) b.value = rawText;
+    }
+    if (state.selectedNotesShowId === showId) {
+        const a = document.getElementById('notes-freeform-textarea');
+        const b = document.getElementById('notes-casual-jotting-textarea');
+        if (a && document.activeElement !== a) a.value = noteText;
+        if (b && document.activeElement !== b) b.value = rawText;
+    }
+
+    await saveState();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    renderShowsSheet();
+    showToast('本场记录已保存（亮点总结 + 散场随笔）', 'success');
+}
+
+function jumpShowWorkSetlist() {
+    if (!activeWorkPageShowId) return;
+    state.selectedSetlistShowId = activeWorkPageShowId;
+    closeShowWorkPage();
+    switchMainTab('setlist');
+}
+
+function getShowHighlightSongsSummary(showId) {
+    const { specials, requests, regular } = getGroupedSetlistForShow(showId);
+    const all = [...specials, ...requests.map(r => r.song), ...regular];
+    const items = [];
+    all.forEach(s => {
+        const m = getComboMeta(showId, s);
+        const hl = (m.highlight || '').trim();
+        if (hl || m.isPriority) {
+            items.push({ song: s, note: hl, isPriority: Boolean(m.isPriority) });
+        }
+    });
+    return items;
+}
+
+function formatOutfitsPartText(outfits) {
+    if (!outfits || typeof outfits !== 'object') return '';
+    return ['P1', 'P2', 'P3', 'P4', 'P5']
+        .filter(k => Boolean((outfits[k] || '').trim()))
+        .map(k => `${k}·${String(outfits[k]).trim()}`)
+        .join(' · ');
+}
+
+// 站次标尺左右小三角：按可见宽度平滑滚动一屏（约 70%，至少 180px）
+function scrollLegRuler(dir) {
+    const ruler = document.getElementById('shows-leg-ruler');
+    if (!ruler) return;
+    bindLegRulerArrowEvents();
+    const maxScroll = Math.max(0, (ruler.scrollWidth || 0) - (ruler.clientWidth || 0));
+    const step = Math.max(180, Math.round((ruler.clientWidth || 0) * 0.7));
+    const target = Math.max(0, Math.min(maxScroll, (ruler.scrollLeft || 0) + (dir < 0 ? -step : step)));
+    if (typeof ruler.scrollTo === 'function') ruler.scrollTo({ left: target, behavior: 'smooth' });
+    else ruler.scrollLeft = target;
+    if (typeof setTimeout === 'function') setTimeout(updateLegRulerArrows, 320);
+    updateLegRulerArrows();
+}
+
+// 根据横向滚动位置刷新左右三角可用状态（到边/无溢出时变灰禁用）
+function updateLegRulerArrows() {
+    const ruler = document.getElementById('shows-leg-ruler');
+    const prevBtn = document.getElementById('shows-leg-ruler-prev');
+    const nextBtn = document.getElementById('shows-leg-ruler-next');
+    // 吸顶标尺条 top 跟随全局 header 实时高度（header 为 sticky top-0 z-30）
+    const bar = document.getElementById('shows-leg-ruler-bar');
+    if (bar) {
+        const header = document.querySelector('header');
+        if (header) bar.style.top = `${header.offsetHeight || 0}px`;
+    }
+    if (!ruler) return;
+    const maxScroll = Math.max(0, (ruler.scrollWidth || 0) - (ruler.clientWidth || 0));
+    const pos = Math.max(0, ruler.scrollLeft || 0);
+    const hasOverflow = maxScroll > 2;
+    if (prevBtn) prevBtn.disabled = !hasOverflow || pos <= 1;
+    if (nextBtn) nextBtn.disabled = !hasOverflow || pos >= maxScroll - 1;
+}
+
+// 绑定标尺滚动与窗口缩放时的三角状态刷新（resize 只绑一次）
+function bindLegRulerArrowEvents() {
+    const ruler = document.getElementById('shows-leg-ruler');
+    if (ruler && ruler.onscroll !== updateLegRulerArrows) ruler.onscroll = updateLegRulerArrows;
+    if (typeof window !== 'undefined' && window.addEventListener && !window.__legRulerArrowBound) {
+        window.__legRulerArrowBound = true;
+        window.addEventListener('resize', updateLegRulerArrows);
+    }
+}
+
+function renderShowsSheet() {
+    if (typeof repairDuplicateAndSortShows === 'function' && repairDuplicateAndSortShows()) {
+        saveState();
+    }
+    const listEl = document.getElementById('shows-sheet-list');
+    const rulerEl = document.getElementById('shows-leg-ruler');
+    if (!listEl) return;
+    const searchInp = document.getElementById('sheet-search-input');
+    const q = ((searchInp && searchInp.value) || '').trim().toLowerCase();
+
+    if (!state.shows.length) {
+        if (rulerEl) rulerEl.innerHTML = '';
+        bindLegRulerArrowEvents();
+        updateLegRulerArrows();
+        listEl.innerHTML = `<div class="bg-white rounded-2xl p-6 border border-sage-border text-center text-[13px] text-sage-muted">还没有场次。点右上角「导入」，把巡演表或 JSON 增量包导入即可建全表。</div>`;
+        return;
+    }
+
+    let cancelCnt = 0, partOutfitCnt = 0, specialCnt = 0;
+    let prevEncore = '';
+    const enriched = state.shows.map((sh, idx) => {
+        const st = computeShowSheetStats(sh.id);
+        const cancelled = getShowWeight(sh) <= 0;
+        const no = getShowDisplayNo(idx);
+        const intNo = Math.floor(no + 1e-9);
+        const isMilestone = !cancelled && SHEET_MILESTONES.includes(intNo);
+        const showNote = (state.showNotes[sh.id] || '').trim();
+        const hlSongs = getShowHighlightSongsSummary(sh.id);
+        const partOutfitText = formatOutfitsPartText(sh.outfits);
+        const hasPartOutfit = Boolean(partOutfitText);
+        const encore = (sh.encore0717 || '').trim();
+        const isEncoreChanged = Boolean(encore) && encore !== prevEncore;
+        if (encore) prevEncore = encore;
+
+        const specialNote = (sh.specialNote || '').trim();
+        const stageNote = (sh.stageNote || '').trim();
+        const stylist = (sh.stylist || '').trim();
+        const cutTags = Array.isArray(sh.cutTags) ? sh.cutTags : [];
+        const hasSpecialOrHighlight = Boolean(specialNote) || Boolean(stageNote) || Boolean(showNote) || hlSongs.length > 0 || isMilestone || (cancelled && Boolean(sh.cancelReason));
+
+        if (cancelled) cancelCnt++;
+        if (hasPartOutfit) partOutfitCnt++;
+        if (hasSpecialOrHighlight) specialCnt++;
+
+        return {
+            sh, idx, st, cancelled, no, intNo, isMilestone, showNote, hlSongs,
+            partOutfitText, hasPartOutfit, encore, isEncoreChanged,
+            specialNote, stageNote, stylist, cutTags, hasSpecialOrHighlight
+        };
+    });
+
+    const sumEl = document.getElementById('shows-sheet-summary');
+    if (sumEl) {
+        sumEl.textContent = `共 ${state.shows.length} 场（未演 ${cancelCnt}）· 🧥 换装记录 ${partOutfitCnt} 场 · 📌 特殊点/亮点 ${specialCnt} 场`;
+    }
+
+    // 按站（leg）聚合章节
+    const chapters = [];
+    const chapterMap = new Map();
+    enriched.forEach(item => {
+        const legName = (item.sh.leg || '').trim() || '未分组站次';
+        if (!chapterMap.has(legName)) {
+            const ch = { idx: chapters.length, leg: legName, legNote: '', items: [] };
+            chapterMap.set(legName, ch);
+            chapters.push(ch);
+        }
+        const ch = chapterMap.get(legName);
+        if (!ch.legNote && item.sh.legNote) ch.legNote = String(item.sh.legNote).trim();
+        ch.items.push(item);
+    });
+
+    // 站次倒序展示：最新一站（第十九站）在最上面，第一站（广州）在最下面；各站内场次仍保持时间升序
+    chapters.reverse();
+    chapters.forEach((ch, i) => { ch.idx = i; });
+
+    // 渲染顶部 19 站锚点标尺
+    if (rulerEl) {
+        rulerEl.innerHTML = chapters.map(ch => {
+            const firstCity = (ch.items.find(x => x.sh.city)?.sh.city || '').trim();
+            const hasHl = Boolean(ch.legNote) || ch.items.some(x => x.hasSpecialOrHighlight);
+            const hasOutfit = ch.items.some(x => x.hasPartOutfit);
+            const hasMilestone = ch.items.some(x => x.isMilestone);
+            const hasCancel = ch.items.some(x => x.cancelled && x.sh.cancelReason);
+
+            const cls = hasHl ? 'ruler-pill has-highlight' : 'ruler-pill';
+            const badges = [
+                hasOutfit ? '🧥' : '',
+                hasMilestone ? '★100' : '',
+                hasCancel ? '⚡' : ''
+            ].filter(Boolean).join('');
+
+            return `<button type="button" onclick="jumpToLegChapter(${ch.idx})" class="${cls}">${escapeHtml(ch.leg)}${firstCity ? `·${escapeHtml(firstCity)}` : ''}${badges ? ` ${badges}` : ''}</button>`;
+        }).join('');
+        bindLegRulerArrowEvents();
+        updateLegRulerArrows();
+    }
+
+    // 过滤 & 渲染各站 B1 分列轨道卡片
+    let chaptersHtml = '';
+    chapters.forEach(ch => {
+        const filteredItems = ch.items.filter(it => {
+            if (sheetFilter === 'outfit' && !it.hasPartOutfit) return false;
+            if (sheetFilter === 'highlight' && !it.hasSpecialOrHighlight && !ch.legNote) return false;
+            if (q) {
+                const songStr = it.hlSongs.map(x => `${x.song} ${x.note}`).join(' ');
+                const hay = [
+                    it.sh.title, it.sh.date, it.sh.city, it.sh.venue, it.sh.leg, ch.legNote,
+                    it.partOutfitText, it.encore, it.stylist, it.specialNote, it.stageNote,
+                    it.sh.cancelReason, it.showNote, it.cutTags.join(' '), songStr,
+                    showNoText(it.idx), formatShowNo(it.no)
+                ].map(v => v || '').join(' ').toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+
+        if (filteredItems.length === 0) return;
+
+        const cities = Array.from(new Set(ch.items.map(x => x.sh.city).filter(Boolean))).join(' / ');
+        const venues = Array.from(new Set(ch.items.map(x => x.sh.venue).filter(Boolean))).join(' · ');
+        const dates = ch.items.map(x => x.sh.date).filter(Boolean);
+        const dateSpan = dates.length > 1 ? `${dates[0].slice(5)} ~ ${dates[dates.length - 1].slice(5)}` : (dates[0] ? dates[0].slice(5) : '');
+        const actCnt = ch.items.filter(x => !x.cancelled).length;
+        const cnlCnt = ch.items.filter(x => x.cancelled).length;
+        const countMeta = cnlCnt > 0 ? `实演 ${actCnt} 场 / 未演 ${cnlCnt} 场` : `共 ${actCnt} 场`;
+
+        const rowsHtml = filteredItems.map(it => {
+            const {
+                sh, idx, st, cancelled, intNo, isMilestone, showNote, hlSongs,
+                partOutfitText, hasPartOutfit, encore, isEncoreChanged,
+                specialNote, stageNote, stylist, cutTags
+            } = it;
+
+            const shortTitle = (sh.title || '').replace(/^\d{4}-\d{2}-\d{2}\s*/, '');
+            const rowCls = cancelled
+                ? 'b1-show-row sheet-cancelled'
+                : (isMilestone ? 'b1-show-row sheet-milestone' : 'b1-show-row');
+
+            const songSnippets = hlSongs.slice(0, 4).map(hs =>
+                `${escapeHtml(hs.song)}${hs.note ? `(${escapeHtml(hs.note)})` : ''}`
+            ).join('、') + (hlSongs.length > 4 ? ` 等${hlSongs.length}首` : '');
+
+            const arcTagsHtml = cutTags.map(t => `<span class="cut-arc-tag">${escapeHtml(t)}</span>`).join('');
+
+            // 中间区左侧：特殊点 + 加歌 + 亮点总结 + 亮点曲（占最大宽度）
+            const midLeftBits = [];
+            if (cancelled && sh.cancelReason) {
+                midLeftBits.push(`<span class="text-[11.5px] font-extrabold text-[#8C3B42]">✕ ${escapeHtml(sh.cancelReason)}</span>`);
+            }
+            if (specialNote) {
+                midLeftBits.push(`<span class="special-point-pill">📌 ${escapeHtml(specialNote)}</span>`);
+            }
+            if (stageNote) {
+                midLeftBits.push(`<span class="text-[11.5px] font-bold text-forest bg-forest-mist px-1.5 py-px rounded">🎤 ${escapeHtml(stageNote)}</span>`);
+            }
+            if (isMilestone) {
+                midLeftBits.push(`<span class="sheet-milestone-tag">★ 第 ${intNo} 场里程碑</span>`);
+            }
+            if (arcTagsHtml) {
+                midLeftBits.push(arcTagsHtml);
+            }
+            if (showNote) {
+                midLeftBits.push(`<span class="text-[12px] text-sage-ink">📝 ${escapeHtml(showNote)}</span>`);
+            }
+            if (songSnippets) {
+                midLeftBits.push(`<span class="text-[11.5px] text-sage-muted truncate">🎵 ${songSnippets}</span>`);
+            }
+            if (!cancelled && st.published > 0) {
+                midLeftBits.push(`<span class="text-[10.5px] font-mono font-bold text-sage-muted">已剪${st.published}</span>`);
+            }
+
+            // 右侧独立轨道：返场服装框（去掉 0717: 前缀） + 造型师
+            const encoreHtml = encore
+                ? (isEncoreChanged
+                    ? `<span class="encore-new-badge"><span class="text-[10px] leading-none">🧥</span><span>${escapeHtml(encore)}</span></span>`
+                    : `<span class="encore-same-box">${escapeHtml(encore)}</span>`)
+                : '';
+            const stylistHtml = stylist ? `<span class="stylist-plain-tag">${escapeHtml(stylist)}</span>` : '';
+
+            return `
+                <div class="${rowCls}" onclick="openShowWorkPage('${sh.id}')">
+                    <!-- 第1列：编号 + 场次（加宽适配三位数场次） -->
+                    <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="px-2 py-0.5 rounded-md ${cancelled ? 'bg-[#7A8A80]' : 'bg-forest'} text-white font-mono font-bold text-[11px] shrink-0">${showNoText(idx)}</span>
+                        <span class="text-[13px] font-extrabold text-sage-ink whitespace-nowrap">${escapeHtml(shortTitle)}</span>
+                    </div>
+
+                    <!-- 第2列：特殊点与亮点（占比较长） + P1~P5 换装（靠最右边，无换装不显示） -->
+                    <div class="b1-mid-zone">
+                        <div class="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                            ${midLeftBits.join('')}
+                        </div>
+                        ${hasPartOutfit ? `<span class="outfit-part-badge"><span class="text-[10px] leading-none">🧥</span><span>${escapeHtml(partOutfitText)}</span></span>` : ''}
+                    </div>
+
+                    <!-- 第3列：返场服装框 · 造型师 -->
+                    <div class="b1-right-zone">
+                        ${encoreHtml}
+                        ${stylistHtml}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        const subMetaParts = [venues, dateSpan, countMeta].filter(Boolean).join(' · ');
+
+        chaptersHtml += `
+            <div id="sheet-leg-sec-${ch.idx}" class="leg-chapter-box">
+                <div class="flex flex-col gap-0.5 pb-2 border-b border-sage-border/80">
+                    <div class="flex items-baseline gap-2 flex-wrap">
+                        <span class="text-[15px] font-extrabold text-forest">📍 ${escapeHtml(ch.leg)}${cities ? ` · ${escapeHtml(cities)}` : ''}</span>
+                        ${ch.legNote ? `<span class="text-sage-border font-normal">｜</span><span class="text-[15px] font-extrabold text-sage-ink">${escapeHtml(ch.legNote)}</span>` : ''}
+                    </div>
+                    ${subMetaParts ? `<div class="text-[11.5px] text-sage-muted pl-5">${escapeHtml(subMetaParts)}</div>` : ''}
+                </div>
+                <div class="flex flex-col gap-1.5">${rowsHtml}</div>
+            </div>
+        `;
+    });
+
+    listEl.innerHTML = chaptersHtml || `<div class="bg-white rounded-2xl p-6 border border-sage-border text-center text-[13px] text-sage-muted">当前筛选或搜索下没有匹配场次。</div>`;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+// ---------------- 批量导入（表格粘贴 / JSON 增量包） ----------------
+
+function openShowImportModal(mode) {
+    setShowImportMode(mode || 'paste');
+    const inp = document.getElementById('show-import-input');
+    if (inp) inp.value = '';
+    const chk = document.getElementById('show-import-append-check');
+    if (chk) chk.checked = false;
+    sheetImportParsed = null;
+    const pv = document.getElementById('show-import-preview');
+    if (pv) { pv.classList.add('hidden'); pv.innerHTML = ''; }
+    const modal = document.getElementById('show-import-modal');
+    if (modal) modal.classList.remove('hidden');
+}
+
+function closeShowImportModal() {
+    const modal = document.getElementById('show-import-modal');
+    if (modal) modal.classList.add('hidden');
+}
+
+function setShowImportMode(m) {
+    sheetImportMode = m === 'json' ? 'json' : 'paste';
+    const pBtn = document.getElementById('imp-mode-paste-btn');
+    const jBtn = document.getElementById('imp-mode-json-btn');
+    if (pBtn) pBtn.className = sheetImportMode === 'paste'
+        ? 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs transition'
+        : 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
+    if (jBtn) jBtn.className = sheetImportMode === 'json'
+        ? 'py-1.5 px-2.5 rounded-lg text-[13px] font-extrabold bg-forest text-white shadow-2xs transition'
+        : 'py-1.5 px-2.5 rounded-lg text-[13px] font-bold text-sage-muted hover:text-sage-ink transition';
+    const hint = document.getElementById('show-import-hint');
+    const inp = document.getElementById('show-import-input');
+    if (hint) {
+        hint.innerHTML = sheetImportMode === 'paste'
+            ? '把巡演表区域直接复制粘贴进来（Excel 复制自带 Tab 分列）。自动识别：日期 / 主题 / 城市 / 场馆 / 站数；含「退票 / 取消 / 未演」的行自动标未演并记录原因。粘贴后先看下方解析预览。'
+            : '粘贴 JSON 增量包（数组），约定 schema：<code class="bg-sage-tint px-1 rounded">[{"no": 108.33, "date":"2026-03-29", "city":"广州", "venue":"…", "theme":"…", "leg":"第九站", "weight":0, "cancelReason":"退票"}]</code>。no = 走表编号（可用 index 按位置匹配）；只合并这些字段，绝不动歌单/排期数据。';
+    }
+    if (inp) inp.placeholder = sheetImportMode === 'paste' ? '在此粘贴表格区域...' : '[{"no":99,"date":"2026-03-28","city":"赣州","venue":"赣州体育中心"}]';
+    renderShowImportPreview();
+}
+
+// 单行解析：Tab 或连续空格分列；日期 / 站数 / 场馆 / 退票 用模式识别，剩下里挑主题与城市
+function parseShowSheetLine(line) {
+    const cells = line.includes('\t') ? line.split(/\t+/) : line.split(/\s{2,}/);
+    const row = { date: '', theme: '', city: '', venue: '', leg: '', weight: 1, hasWeight: false, cancelReason: '', refNo: null, raw: line.trim() };
+    const used = new Array(cells.length).fill(false);
+    let m;
+    cells.forEach((c, i) => {
+        const cell = (c || '').trim();
+        if (!cell) { used[i] = true; return; }
+        if (!row.date && (m = cell.match(/(\d{4})\s*[./\-年]\s*(\d{1,2})\s*[./\-月]?\s*(\d{1,2})/))) {
+            row.date = `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+            used[i] = true; return;
+        }
+        if (!row.leg && /第[0-9一二三四五六七八九十百]+站/.test(cell)) {
+            row.leg = (cell.match(/第[0-9一二三四五六七八九十百]+站/) || [''])[0];
+            used[i] = true; return;
+        }
+        if (!row.venue && /(中心|体育馆|体育场|大剧院|剧院|音乐厅|会展|艺术中心)/.test(cell) && cell.length >= 4) {
+            row.venue = cell; used[i] = true; return;
+        }
+        if (/(退票|取消|未演|停演)/.test(cell)) {
+            row.weight = 0;
+            row.hasWeight = true;
+            row.cancelReason = row.cancelReason || cell;
+            used[i] = true; return;
+        }
+        if (row.refNo === null && /^第?\d+场?$/.test(cell)) {
+            row.refNo = parseInt(cell.replace(/\D/g, ''), 10) || null;
+            used[i] = true; return;
+        }
+        if (/^\d+(首|次)?$/.test(cell)) { used[i] = true; return; }
+    });
+    const rest = cells.map((c, i) => used[i] ? '' : (c || '').trim()).filter(Boolean);
+    if (rest.length === 1) {
+        if (/——|主题|服装/.test(rest[0])) row.theme = rest[0]; else row.city = rest[0];
+    } else if (rest.length >= 2) {
+        const themeIdx = rest.findIndex(t => /——|主题|服装/.test(t));
+        if (themeIdx >= 0) {
+            row.theme = rest[themeIdx];
+            rest.splice(themeIdx, 1);
+        } else {
+            row.theme = rest[0];
+            rest.splice(0, 1);
+        }
+        row.city = rest[0] || '';
+    }
+    return row;
+}
+
+function parseShowImportRaw(text) {
+    if (sheetImportMode === 'json') {
+        let items;
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
+        try { items = JSON.parse(text); } catch (e) { return { ok: false, error: 'JSON 解析失败：' + e.message, rows: [] }; }
+        if (!Array.isArray(items)) return { ok: false, error: '应为 JSON 数组，如 [{"no":99,...}]', rows: [] };
+        const rows = items.filter(it => it && typeof it === 'object').map(it => ({
+            date: (it.date || '').trim(), theme: (it.theme || '').trim(), city: (it.city || '').trim(),
+            venue: (it.venue || '').trim(), leg: (it.leg || '').trim(),
+            legNote: (it.legNote || '').trim(),
+            specialNote: (it.specialNote || '').trim(),
+            encore0717: (it.encore0717 || '').trim(),
+            stylist: (it.stylist || '').trim(),
+            stageNote: (it.stageNote || '').trim(),
+            outfits: (it.outfits && typeof it.outfits === 'object') ? it.outfits : null,
+            weight: Number.isFinite(Number(it.weight)) ? Number(it.weight) : 1,
+            hasWeight: it.weight != null && Number.isFinite(Number(it.weight)),
+            cancelReason: (it.cancelReason || '').trim(), refNo: it.no != null ? Number(it.no) : null,
+            index: Number.isFinite(Number(it.index)) ? Number(it.index) : null,
+            title: (it.title || '').trim(), raw: JSON.stringify(it)
+        }));
+        return { ok: rows.length > 0, error: rows.length ? '' : '数组里没有可用对象', rows };
+    }
+    const rows = (text || '').split(/\n+/).map(l => l.trim()).filter(Boolean)
+        .filter(l => !/^.*(日期|城市|时间).*(日期|城市|时间)/.test(l) || l.split(/\t+|\s{2,}/).length < 4)
+        .map(parseShowSheetLine);
+    return { ok: rows.length > 0, error: rows.length ? '' : '没有解析到任何行', rows };
+}
+
+function renderShowImportPreview() {
+    const pv = document.getElementById('show-import-preview');
+    if (!pv) return;
+    const text = (document.getElementById('show-import-input') || {}).value || '';
+    if (!text.trim()) { pv.classList.add('hidden'); sheetImportParsed = null; return; }
+    const res = parseShowImportRaw(text);
+    sheetImportParsed = res;
+    pv.classList.remove('hidden');
+    if (!res.ok) {
+        pv.innerHTML = `<span class="text-[#8C3B42] font-bold">✕ ${escapeHtml(res.error)}</span>`;
+        return;
+    }
+    const rows = res.rows;
+    const sample = rows.slice(0, 5).map((r, i) => {
+        const bits = [r.date, r.theme, r.city, r.venue, r.leg].filter(Boolean).join(' / ');
+        return `<div class="truncate">#${i + 1} ${escapeHtml(bits || '(空行)')}${r.weight <= 0 ? ' <b class="text-[#8C3B42]">[未演:' + escapeHtml(r.cancelReason || '?') + ']</b>' : ''}</div>`;
+    }).join('');
+    pv.innerHTML = `<div class="font-bold text-sage-ink mb-1">解析到 ${rows.length} 行（未演 ${rows.filter(r => r.weight <= 0).length} 行），前 5 行预览：</div>${sample}${rows.length > 5 ? `<div class="text-sage-muted mt-1">…共 ${rows.length} 行</div>` : ''}`;
+}
+
+function sheetMakeShowFromRow(r) {
+    const title = r.title || [r.city, r.date].filter(Boolean).join(' ') || r.raw.slice(0, 20) || '未命名场次';
+    return {
+        id: genId('sh'), title,
+        date: r.date || '', city: r.city || '', venue: r.venue || '',
+        theme: r.theme || '', leg: r.leg || '',
+        weight: r.hasWeight ? r.weight : 1,
+        cancelReason: r.cancelReason || ''
+    };
+}
+
+function sheetMergeShowFields(sh, r) {
+    ['date', 'city', 'venue', 'theme', 'leg', 'legNote', 'specialNote', 'encore0717', 'stylist', 'stageNote', 'cancelReason'].forEach(k => {
+        if (r[k]) sh[k] = r[k];
+    });
+    if (r.outfits && typeof r.outfits === 'object') {
+        sh.outfits = Object.assign({}, sh.outfits || {}, r.outfits);
+    }
+    if (r.title) sh.title = r.title;
+    // 只在行里显式给了权重（JSON 带 weight / 粘贴行含退票）才动权重，避免把自定义权重重置回 1
+    if (r.hasWeight && Number.isFinite(r.weight) && r.weight >= 0 && r.weight <= 1) sh.weight = r.weight;
+}
+
+// 导入匹配键：去除全部空白（含全角空格）
+function normImportTitleForMatch(v) {
+    return String(v || '').replace(/\s+/g, '');
+}
+
+// 提取城市站次核心名（去掉前缀 YYMMDD / YYYY-MM-DD 与括号备注，如 "260328广州5" -> "广州5"）
+function extractStopCoreKey(v) {
+    return String(v || '')
+        .replace(/\s+/g, '')
+        .replace(/^(\d{4}-\d{2}-\d{2}|\d{6})/, '')
+        .replace(/（.*?）|\(.*?\)/g, '');
+}
+
+// 提取标题开头的日期前缀（YYMMDD 或 YYYY-MM-DD，如 "260808杭州" -> "260808"）
+function extractTitleDatePrefix(v) {
+    const m = String(v || '').replace(/\s+/g, '').match(/^(\d{4}-\d{2}-\d{2}|\d{6})/);
+    return m ? m[1] : '';
+}
+
+// 核心名相同还需日期前缀一致或任一方无前缀，才视为同一场（避免 260808杭州 / 260809杭州 被误合并）
+function isStopPrefixCompatible(titleA, titleB) {
+    const pa = extractTitleDatePrefix(titleA);
+    const pb = extractTitleDatePrefix(titleB);
+    return pa === pb || !pa || !pb;
+}
+
+// 自动合并重复站次（如老库里的"广州5"与新追加的"260328广州5"）并按日期顺序重排
+function repairDuplicateAndSortShows() {
+    if (!Array.isArray(state.shows) || state.shows.length < 2) return false;
+    let changed = false;
+    const byCore = new Map();
+    const keepList = [];
+
+    state.shows.forEach(sh => {
+        if (!sh || typeof sh !== 'object') return;
+        const core = extractStopCoreKey(sh.title);
+        const list = core ? (byCore.get(core) || []) : [];
+        let target = null;
+        if (list.length) {
+            const sp = extractTitleDatePrefix(sh.title);
+            target = (sp && list.find(t => extractTitleDatePrefix(t.title) === sp))
+                || list.find(t => isStopPrefixCompatible(t.title, sh.title))
+                || null;
+        }
+        if (target) {
+            ['date', 'city', 'venue', 'theme', 'leg', 'legNote', 'specialNote', 'encore0717', 'stylist', 'stageNote', 'cancelReason'].forEach(k => {
+                if (sh[k]) target[k] = sh[k];
+            });
+            if (sh.outfits && typeof sh.outfits === 'object') {
+                target.outfits = Object.assign({}, target.outfits || {}, sh.outfits);
+            }
+            if (sh.title && sh.title.length >= (target.title || '').length) target.title = sh.title;
+            if (sh.weight != null && sh.weight !== 1) target.weight = sh.weight;
+            changed = true;
+        } else {
+            if (core) {
+                list.push(sh);
+                byCore.set(core, list);
+            }
+            keepList.push(sh);
+        }
+    });
+
+    if (changed) state.shows = keepList;
+
+    // 按有效 YYYY-MM-DD 日期升序校准（无日期条目保持原相对位置）
+    const isIso = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || '').trim());
+    const beforeOrder = state.shows.map(s => s.id).join(',');
+    state.shows.sort((a, b) => {
+        const da = String((a && a.date) || '').trim();
+        const db = String((b && b.date) || '').trim();
+        if (isIso(da) && isIso(db) && da !== db) return da < db ? -1 : 1;
+        return 0;
+    });
+    if (state.shows.map(s => s.id).join(',') !== beforeOrder) changed = true;
+    return changed;
+}
+
+async function confirmShowImport() {
+    if (!sheetImportParsed || !sheetImportParsed.ok) { showToast('先粘贴内容并确认解析预览', 'error'); return; }
+    const rows = sheetImportParsed.rows;
+    const append = document.getElementById('show-import-append-check').checked;
+    let updCnt = 0, newCnt = 0, skippedCnt = 0;
+    if (sheetImportMode === 'paste') {
+        rows.forEach((r, i) => {
+            if (append || i >= state.shows.length) { state.shows.push(sheetMakeShowFromRow(r)); newCnt += 1; }
+            else { sheetMergeShowFields(state.shows[i], r); updCnt += 1; }
+        });
+    } else {
+        rows.forEach(r => {
+            const rTitleNorm = normImportTitleForMatch(r.title);
+            const rCoreKey = extractStopCoreKey(r.title);
+            const rDate = String(r.date || '').trim();
+            let idx = -1;
+            let blockedNew = false;
+
+            // ① 提供了 date：按日期匹配；同日恰好 1 场才算命中，同日多场留待 title 判定，仍未命中则不误追加
+            if (rDate) {
+                const sameDayIdxs = [];
+                state.shows.forEach((s, i) => {
+                    if (String((s && s.date) || '').trim() === rDate) sameDayIdxs.push(i);
+                });
+                if (sameDayIdxs.length === 1) idx = sameDayIdxs[0];
+                else if (sameDayIdxs.length > 1) blockedNew = true;
+            }
+
+            // ② 未提供 date 或按日期未命中：按去空白后的 title 或城市站次核心名（如"广州5"）匹配
+            if (idx === -1 && rTitleNorm) {
+                const sameTitleIdxs = [];
+                state.shows.forEach((s, i) => {
+                    const sTitle = normImportTitleForMatch(s && s.title);
+                    const sCore = extractStopCoreKey(s && s.title);
+                    if (sTitle === rTitleNorm || (rCoreKey && sCore === rCoreKey && isStopPrefixCompatible(r.title, s && s.title))) sameTitleIdxs.push(i);
+                });
+                if (sameTitleIdxs.length === 1) { idx = sameTitleIdxs[0]; blockedNew = false; }
+                else if (sameTitleIdxs.length > 1) blockedNew = true;
+            }
+
+            // ③ 兼容：走表编号 no（refNo）→ ④ 行号 index
+            if (idx === -1 && r.refNo != null) {
+                idx = state.shows.findIndex((s, i) => Math.abs(getShowDisplayNo(i) - r.refNo) < 0.005);
+            }
+            if (idx === -1 && r.index != null && r.index >= 0 && r.index < state.shows.length) {
+                idx = r.index;
+            }
+
+            if (append) {
+                state.shows.push(sheetMakeShowFromRow(r)); newCnt += 1;
+            } else if (idx !== -1) {
+                const mergeRow = Object.assign({}, r);
+                // 已有标题不被覆盖（仅原标题为空时由合并写入）
+                if (String((state.shows[idx] && state.shows[idx].title) || '').trim()) mergeRow.title = '';
+                sheetMergeShowFields(state.shows[idx], mergeRow); updCnt += 1;
+            } else if (blockedNew) {
+                skippedCnt += 1;
+            } else {
+                state.shows.push(sheetMakeShowFromRow(r)); newCnt += 1;
+            }
+        });
+    }
+    repairDuplicateAndSortShows();
+    await saveState();
+    closeShowImportModal();
+    renderShowsSheet();
+    renderShowsList();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    showToast(`导入完成：更新 ${updCnt} 场 · 新建 ${newCnt} 场${skippedCnt > 0 ? ` · 跳过 ${skippedCnt} 条（同日多场/同名多条无法唯一匹配，未追加）` : ''}${rows.some(r => r.weight <= 0) ? '（含未演场）' : ''}`, skippedCnt > 0 ? 'warning' : 'success');
+}
+
+// ---------------- 单场编辑弹窗 ----------------
+
+let showEditIdx = -1;
+
+function openShowEditModal(idx) {
+    if (idx < 0 || idx >= state.shows.length) return;
+    showEditIdx = idx;
+    const sh = state.shows[idx];
+    document.getElementById('show-edit-modal-title').textContent = `编辑场次 · ${showNoText(idx)}`;
+    document.getElementById('show-edit-title').value = sh.title || '';
+    document.getElementById('show-edit-date').value = sh.date || '';
+    document.getElementById('show-edit-city').value = sh.city || '';
+    document.getElementById('show-edit-venue').value = sh.venue || '';
+    document.getElementById('show-edit-theme').value = sh.theme || '';
+    document.getElementById('show-edit-leg').value = sh.leg || '';
+    document.getElementById('show-edit-cancel-reason').value = sh.cancelReason || '';
+    const wSel = document.getElementById('show-edit-weight');
+    wSel.innerHTML = SHOW_WEIGHT_OPTS.map(o =>
+        `<option value="${o.v}"${Number(getShowWeight(sh)) === o.v ? ' selected' : ''}>${o.label}</option>`
+    ).join('');
+    const modal = document.getElementById('show-edit-modal');
+    if (modal) modal.classList.remove('hidden');
+}
+
+function closeShowEditModal() {
+    const modal = document.getElementById('show-edit-modal');
+    if (modal) modal.classList.add('hidden');
+    showEditIdx = -1;
+}
+
+async function saveShowEditModal() {
+    if (showEditIdx < 0) return;
+    const sh = state.shows[showEditIdx];
+    const val = id => ((document.getElementById(id) || {}).value || '').trim();
+    const title = val('show-edit-title');
+    if (title) sh.title = title;
+    sh.date = val('show-edit-date');
+    sh.city = val('show-edit-city');
+    sh.venue = val('show-edit-venue');
+    sh.theme = val('show-edit-theme');
+    sh.leg = val('show-edit-leg');
+    sh.cancelReason = val('show-edit-cancel-reason');
+    const w = Number(document.getElementById('show-edit-weight').value);
+    if (Number.isFinite(w) && w >= 0 && w <= 1) sh.weight = w;
+    await saveState();
+    closeShowEditModal();
+    renderShowsList();
+    renderShowsSheet();
+    renderSetlistView();
+    renderScheduleWorkspaceBoard();
+    showToast('场次信息已保存', 'success');
 }
 
 function jumpToShowSetlist(showId) {
@@ -5285,6 +6935,7 @@ async function deleteRuleItem(idx) {
 }
 
 function renderExcludedLibraryList() {
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const filter = (document.getElementById('excluded-search-input')?.value || '').trim().toLowerCase();
     const listEl = document.getElementById('lib-excluded-list');
     const now = Date.now();
@@ -5295,7 +6946,7 @@ function renderExcludedLibraryList() {
         if (raw.status === 'full' || raw.status === 'insufficient' || isSnoozed) {
             const { showId, song } = parseComboKey(key);
             const showIdx = state.shows.findIndex(s => s.id === showId);
-            const showTitle = showIdx !== -1 ? `第 ${showIdx + 1} 场 · ${state.shows[showIdx].title}` : '历史场次';
+            const showTitle = showIdx !== -1 ? `${showNoText(showIdx)} · ${state.shows[showIdx].title}` : '历史场次';
             items.push({ key, showId, song, showTitle, status: raw.status, isSnoozed });
         }
     });
@@ -5607,10 +7258,12 @@ function renderSongPickerModalContent(guesses, initialNote = '') {
     renderDraftPickerFilteredList();
     document.getElementById('draft-song-picker-modal').classList.remove('hidden');
     lucide.createIcons();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     setTimeout(() => { if (directInp) directInp.focus(); }, 40);
 }
 
 function handlePickerDirectInput() {
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const directVal = (document.getElementById('draft-picker-direct-note-input')?.value || '').trim();
     const searchInp = document.getElementById('draft-picker-search-input');
     if (searchInp && !searchInp.value.trim()) {
@@ -5636,6 +7289,7 @@ function closeDraftSongPickerModal() {
 function renderDraftPickerFilteredList() {
     const showId = state.selectedNotesShowId;
     const songs = getEffectiveSetlistForShow(showId);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const kw = (document.getElementById('draft-picker-search-input')?.value || '').trim().toLowerCase();
     const listEl = document.getElementById('draft-picker-results-list');
     if (!listEl) return;
@@ -5675,6 +7329,7 @@ function renderDraftPickerFilteredList() {
 function pickFirstFilteredDraftSong() {
     const showId = state.selectedNotesShowId;
     const songs = getEffectiveSetlistForShow(showId);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const kw = (document.getElementById('draft-picker-search-input')?.value || '').trim().toLowerCase();
     const matched = kw ? songs.filter(s => s.toLowerCase().includes(kw)) : songs;
     if (matched.length > 0) {
@@ -5685,7 +7340,9 @@ function pickFirstFilteredDraftSong() {
 async function confirmDraftSongFromPicker(selectedSong) {
     const mode = songPickerModalMode;
     const idx = activeDraftPickerIndex;
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const directNote = (document.getElementById('draft-picker-direct-note-input')?.value || '').trim();
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const isPri = Boolean(document.getElementById('draft-picker-priority-check')?.checked);
     closeDraftSongPickerModal();
 
@@ -5720,6 +7377,7 @@ async function confirmDraftSongFromPicker(selectedSong) {
     let learnedMsg = '';
 
     if (wrongToken && wrongToken.length >= 1) {
+        // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
         if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
             state.customSongAliases = {};
         }
@@ -5767,7 +7425,7 @@ function applyDraftToStateObject(showId, draft) {
     const merged = prevMeta.highlight && note && !prevMeta.highlight.includes(note)
         ? `${prevMeta.highlight}；${note}`
         : (note || prevMeta.highlight);
-    updateComboMeta(showId, song, { highlight: merged, isPriority: true });
+    updateComboMeta(showId, song, { highlight: merged });
     syncTaskHighlightSnapshots(showId, song, merged);
 }
 
@@ -5892,6 +7550,7 @@ async function addAliasForSelectedNotesSong() {
     const tokens = raw.split(/[\s,，、;；]+/).map(t => t.replace(/^[《<【「]+|[》>】」]+$/g, '').trim()).filter(Boolean);
     if (!tokens.length) return;
 
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
         state.customSongAliases = {};
     }
@@ -5922,6 +7581,7 @@ async function addCustomSongAliasMapping() {
     }
 
     const tokens = rawTrig.split(/[\s,，、;；]+/).map(t => t.replace(/^[《<【「]+|[》>】」]+$/g, '').trim()).filter(Boolean);
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     if (!state.customSongAliases || typeof state.customSongAliases !== 'object') {
         state.customSongAliases = {};
     }
@@ -6239,4 +7899,511 @@ function renderPublishStatsView() {
         renderBucketCard(`${dimLabel} · 高频（≥2次）`, hot, 'text-forest font-extrabold') +
         renderBucketCard(`${dimLabel} · 发过1次`, once, 'text-sage-muted font-bold') +
         renderBucketCard(`${dimLabel} · 尚未发布（0次）`, zero, 'text-sage-muted');
+}
+
+// =====================================================================
+// 全屏看板排期工作台（第1阶段：三档歌单池 + 14天日程/整月日历格 + 点选快排）
+// =====================================================================
+let kbState = {
+    showId: '',
+    filter: 'unfull',       // 'unfull'(未发整曲) | 'unclip'(未发片段) | 'highlight'(亮点未发)
+    targetMode: 'schedule', // 'schedule'(未来14天) | 'month'(整月日历格)
+    selectedSong: '',
+    searchKw: '',
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth()
+};
+
+function handleKanbanSearchInput(val) {
+    kbState.searchKw = String(val || '').trim().toLowerCase();
+    // 若输入内容精确匹配到某场次关键词，同步过滤顶部场次下拉并刷新歌单池
+    if (kbState.searchKw) {
+        const hitShow = (state.shows || []).find((sh, idx) =>
+            `${showNoText(idx)} ${sh.title} ${sh.city || ''}`.toLowerCase().includes(kbState.searchKw)
+        );
+        const songHit = getEffectiveSetlistForShow(kbState.showId).some(s => s.toLowerCase().includes(kbState.searchKw));
+        if (hitShow && !songHit && hitShow.id !== kbState.showId) {
+            kbState.showId = hitShow.id;
+            const sel = document.getElementById('kb-show-select');
+            if (sel) sel.value = hitShow.id;
+        }
+    }
+    renderKanbanPool();
+}
+
+function openKanbanModal() {
+    const scopeShows = getActiveScopeShows();
+    if (!kbState.showId || !state.shows.some(s => s.id === kbState.showId)) {
+        kbState.showId = scopeShows.length > 0
+            ? scopeShows[scopeShows.length - 1].id
+            : (state.shows[state.shows.length - 1]?.id || '');
+    }
+    kbState.selectedSong = '';
+    kbState.searchKw = '';
+    const kbInp = document.getElementById('kb-pool-search-input');
+    if (kbInp) kbInp.value = '';
+    const now = new Date();
+    kbState.calYear = now.getFullYear();
+    kbState.calMonth = now.getMonth();
+
+    const modal = document.getElementById('kanban-board-modal');
+    if (modal) modal.classList.remove('hidden');
+    bindKanbanDragEvents();
+    renderKanbanAll();
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function closeKanbanModal() {
+    const modal = document.getElementById('kanban-board-modal');
+    if (modal) modal.classList.add('hidden');
+    kbState.selectedSong = '';
+}
+
+function handleKanbanShowChange(showId) {
+    kbState.showId = showId;
+    kbState.selectedSong = '';
+    renderKanbanAll();
+}
+
+function setKanbanFilter(filterKey) {
+    kbState.filter = ['unfull', 'unclip', 'highlight'].includes(filterKey) ? filterKey : 'unfull';
+    kbState.selectedSong = '';
+    document.querySelectorAll('.kb-filter-btn').forEach(btn => {
+        const active = btn.dataset.kbfilter === kbState.filter;
+        btn.className = active
+            ? 'kb-filter-btn px-2.5 py-1 rounded-lg text-[12px] font-extrabold bg-forest text-white transition cursor-pointer'
+            : 'kb-filter-btn px-2.5 py-1 rounded-lg text-[12px] font-bold text-sage-muted hover:text-sage-ink transition cursor-pointer';
+    });
+    renderKanbanPool();
+    renderKanbanTarget();
+}
+
+function setKanbanTargetMode(mode) {
+    kbState.targetMode = mode === 'month' ? 'month' : 'schedule';
+    document.querySelectorAll('.kb-target-btn').forEach(btn => {
+        const active = btn.dataset.kbtarget === kbState.targetMode;
+        btn.className = active
+            ? 'kb-target-btn px-3 py-1 rounded-lg text-[12px] font-extrabold bg-forest text-white transition cursor-pointer'
+            : 'kb-target-btn px-3 py-1 rounded-lg text-[12px] font-bold text-sage-muted hover:text-sage-ink transition cursor-pointer';
+    });
+    const nav = document.getElementById('kb-month-nav');
+    if (nav) nav.classList.toggle('hidden', kbState.targetMode !== 'month');
+    renderKanbanTarget();
+}
+
+function shiftKanbanMonth(delta) {
+    kbState.calMonth += delta;
+    if (kbState.calMonth < 0) { kbState.calMonth = 11; kbState.calYear--; }
+    else if (kbState.calMonth > 11) { kbState.calMonth = 0; kbState.calYear++; }
+    renderKanbanTarget();
+}
+
+function toggleKanbanSongPick(songName) {
+    kbState.selectedSong = (kbState.selectedSong === songName) ? '' : songName;
+    renderKanbanPool();
+    renderKanbanTarget();
+}
+
+function renderKanbanAll() {
+    const sel = document.getElementById('kb-show-select');
+    if (sel && state.shows.length) {
+        sel.innerHTML = state.shows.map((sh, idx) =>
+            `<option value="${sh.id}">${showNoText(idx)} · ${escapeHtml(sh.title)}</option>`
+        ).join('');
+        sel.value = kbState.showId;
+    }
+    setKanbanFilter(kbState.filter);
+    setKanbanTargetMode(kbState.targetMode);
+}
+
+function buildKanbanSongCardHtml(song) {
+    const m = getComboMeta(kbState.showId, song);
+    const isSpecial = isShowSpecialSong(kbState.showId, song);
+    const reqInfo = isSpecial ? null : getShowRequestInfo(kbState.showId, song);
+    const isPicked = kbState.selectedSong === song;
+    const schEntry = findAnyScheduledEntry(kbState.showId, song);
+
+    let cls = 'kb-song-pill';
+    if (isSpecial) cls += ' is-special';
+    else if (reqInfo) cls += ' is-request';
+    else if (m.status === 'clip') cls += ' is-clip';
+    else if (m.isPriority) cls += ' is-star-regular';
+    if (isPicked) cls += ' is-selected';
+
+    const prefix = isSpecial
+        ? '<span class="px-1.5 py-0.2 rounded-full bg-[#A87C2A] text-white text-[10px] leading-tight shrink-0">限</span>'
+        : (reqInfo ? `<span class="px-1.5 py-0.2 rounded-full bg-[#2F5273] text-white text-[10px] leading-tight shrink-0">点${reqInfo.order}</span>` : '');
+    const star = m.isPriority ? '<span class="text-coral text-[11.5px] shrink-0">★</span>' : '';
+    const dateTag = schEntry ? `<span class="text-[10px] font-mono text-forest bg-white/95 px-1.5 rounded-full border border-sage-border shrink-0">${schEntry.date.slice(5)}</span>` : '';
+
+    return `
+        <button type="button" data-kb-song="${escapeHtml(song)}" title="${escapeHtml(song)}${schEntry ? ' · 已排 ' + schEntry.date : ''}" onclick="toggleKanbanSongPick('${escapeJs(song)}')" class="${cls}">
+            ${prefix}
+            <span class="truncate min-w-0">${escapeHtml(song)}</span>
+            ${star}
+            ${dateTag}
+        </button>
+    `;
+}
+
+function renderKanbanPool() {
+    const poolEl = document.getElementById('kb-songs-pool');
+    const countEl = document.getElementById('kb-pool-count');
+    const hintEl = document.getElementById('kb-selected-hint');
+    if (!poolEl || !kbState.showId) return;
+
+    const kw = (kbState.searchKw || '').trim().toLowerCase();
+    const matchFilter = song => {
+        const m = getComboMeta(kbState.showId, song);
+        if (m.status === 'full' || m.status === 'insufficient') return false;
+        if (kw) {
+            const hl = (m.highlight || '').toLowerCase();
+            if (!song.toLowerCase().includes(kw) && !hl.includes(kw)) return false;
+        }
+        if (kbState.filter === 'unclip') return m.status === 'pending';
+        if (kbState.filter === 'highlight') return m.isPriority || Boolean((m.highlight || '').trim());
+        return true; // 'unfull': pending + clip
+    };
+
+    const grouped = getGroupedSetlistForShow(kbState.showId);
+    const spList = grouped.specials.filter(matchFilter);
+    const reqList = grouped.requests.map(r => r.song).filter(matchFilter);
+    const regList = grouped.regular.filter(matchFilter);
+    const totalCount = spList.length + reqList.length + regList.length;
+
+    if (countEl) countEl.textContent = `${totalCount} 首`;
+    if (hintEl) {
+        hintEl.textContent = kbState.selectedSong
+            ? `已选《${kbState.selectedSong}》，点日程即可排入`
+            : '点选歌曲后，点击日程日期即可排入';
+        hintEl.className = kbState.selectedSong
+            ? 'text-[11.5px] font-extrabold text-coral truncate'
+            : 'text-[11.5px] font-bold text-sage-muted truncate';
+    }
+
+    if (totalCount === 0) {
+        poolEl.innerHTML = `<div class="w-full py-5 text-center text-[12.5px] text-sage-muted">当前筛选下没有待排曲目</div>`;
+        return;
+    }
+
+    const sections = [];
+    const topPriorityList = [...spList, ...reqList];
+    if (topPriorityList.length > 0) {
+        sections.push(`
+            <div class="flex flex-col gap-1.5">
+                <div class="kb-group-label">单场限定 · 点歌（${topPriorityList.length}）</div>
+                <div class="kb-song-grid">${topPriorityList.map(buildKanbanSongCardHtml).join('')}</div>
+            </div>
+        `);
+    }
+    if (regList.length > 0) {
+        sections.push(`
+            <div class="flex flex-col gap-1.5">
+                <div class="kb-group-label">常规歌单（${regList.length}）</div>
+                <div class="kb-song-grid">${regList.map(buildKanbanSongCardHtml).join('')}</div>
+            </div>
+        `);
+    }
+    poolEl.innerHTML = sections.join('');
+}
+
+function renderKanbanTarget() {
+    const container = document.getElementById('kb-target-container');
+    if (!container) return;
+    const readyCls = kbState.selectedSong ? ' is-ready' : '';
+
+    if (kbState.targetMode === 'schedule') {
+        const todayStr = getTodayStr();
+        const cards = [];
+        for (let i = 0; i < 14; i++) {
+            const dStr = addDaysToDateStr(todayStr, i);
+            const list = sortSchedTasks(state.schedules[dStr] || []);
+            const isToday = dStr === todayStr;
+            const isEmpty = list.length === 0;
+            const rel = getRelativeDateLabel(dStr);
+            const wk = getWeekdayLabel(dStr);
+
+            if (isEmpty && !isToday) {
+                cards.push(`
+                    <div data-kb-date="${dStr}" onclick="handleKanbanDateTap('${dStr}')" class="kb-drop-card is-empty-day${readyCls}">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="sched-date-pill is-empty">${dStr.slice(5)}</span>
+                            <span class="text-[12.5px] font-bold text-sage-muted">${wk}</span>
+                            ${rel !== dStr.slice(5) ? `<span class="text-[11.5px] font-bold text-forest">${rel}</span>` : ''}
+                        </div>
+                        <span class="text-[11.5px] font-semibold text-sage-muted/75 shrink-0">${kbState.selectedSong ? '+ 排入这天' : '空档'}</span>
+                    </div>
+                `);
+                continue;
+            }
+
+            const tasksHtml = list.length === 0
+                ? `<div class="text-[12px] text-sage-muted/80 py-0.5">${kbState.selectedSong ? '拖入或点此排入今天' : '今天暂无排期'}</div>`
+                : `<div class="flex flex-wrap gap-1.5">${list.map(t =>
+                    `<button type="button" onclick="event.stopPropagation()" data-kb-sched-task="${escapeHtml(t.id)}" data-kb-sched-date="${dStr}" title="按住拖回左侧歌单池可撤销排期，拖到其他日期可改期" class="kb-sched-chip px-2.5 py-1 rounded-full text-[12px] font-extrabold text-sage-ink max-w-full"><span class="text-sage-muted text-[10px] shrink-0">⋮⋮</span><span class="truncate">${escapeHtml(t.showTitle.replace(/^\d{4}-\d{2}-\d{2}\s*/, ''))} · 《${escapeHtml(t.song)}》</span></button>`
+                ).join('')}</div>`;
+
+            cards.push(`
+                <div data-kb-date="${dStr}" onclick="handleKanbanDateTap('${dStr}')" class="kb-drop-card${isToday ? ' is-today-card' : ''}${readyCls}">
+                    <div class="flex items-center justify-between gap-1.5">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="sched-date-pill ${isToday ? 'is-today' : 'is-active'}">${dStr.slice(5)}</span>
+                            <span class="text-[12.5px] font-bold text-sage-ink">${wk}</span>
+                            ${rel !== dStr.slice(5) ? `<span class="text-[11.5px] font-bold text-forest">${rel}</span>` : ''}
+                        </div>
+                        <span class="text-[11.5px] font-mono font-bold text-sage-muted shrink-0">${list.length} 首</span>
+                    </div>
+                    ${tasksHtml}
+                </div>
+            `);
+        }
+        container.innerHTML = `<div class="kb-schedule-grid">${cards.join('')}</div>`;
+        return;
+    }
+
+    // 整月日历格模式：自适应撑满整个右侧区域
+    const y = kbState.calYear;
+    const m = kbState.calMonth;
+    const titleEl = document.getElementById('kb-month-title');
+    if (titleEl) titleEl.textContent = `${y}年${String(m + 1).padStart(2, '0')}月`;
+
+    let startWeekday = new Date(y, m, 1).getDay() - 1;
+    if (startWeekday < 0) startWeekday = 6;
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const todayStr = getTodayStr();
+
+    let cells = '<div class="kb-month-wrap">';
+    cells += '<div class="grid grid-cols-7 gap-1 text-center text-[11px] font-bold text-sage-muted mb-1 shrink-0"><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div class="text-forest">六</div><div class="text-coral">日</div></div>';
+    cells += '<div class="kb-month-days-grid">';
+    for (let i = 0; i < startWeekday; i++) {
+        cells += `<div class="rounded-xl bg-sage-tint/35"></div>`;
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+        const dStr = formatDateParts(y, m, d);
+        const logs = state.schedules[dStr] || [];
+        const isToday = dStr === todayStr;
+        const tags = logs.slice(0, 3).map(it =>
+            `<button type="button" onclick="event.stopPropagation()" data-kb-sched-task="${escapeHtml(it.id)}" data-kb-sched-date="${dStr}" title="按住拖回左侧歌单池可撤销排期，拖到其他日期可改期" class="kb-sched-chip w-full justify-start px-1.5 py-[1px] rounded-full bg-forest-mist text-forest text-[10.5px] font-extrabold leading-tight"><span class="truncate">${escapeHtml(it.song)}</span></button>`
+        ).join('') + (logs.length > 3 ? `<span class="text-[9.5px] font-mono text-sage-muted">+${logs.length - 3}</span>` : '');
+
+        cells += `
+            <div data-kb-date="${dStr}" onclick="handleKanbanDateTap('${dStr}')" class="kb-cal-cell${readyCls} ${isToday ? 'ring-1 ring-coral bg-[#FFF9F7]' : ''}">
+                <span class="text-[11.5px] font-mono font-extrabold ${isToday ? 'text-coral' : 'text-sage-ink'}">${d}</span>
+                ${tags}
+            </div>
+        `;
+    }
+    cells += '</div></div>';
+    container.innerHTML = cells;
+}
+
+async function handleKanbanDateTap(dateStr) {
+    if (!kbState.selectedSong || !kbState.showId || !dateStr) return;
+    const song = kbState.selectedSong;
+    const res = writeScheduleEntryToDate(kbState.showId, song, dateStr, 'pending');
+
+    if (res.blocked) {
+        showToast(`《${song}》已排在 ${scheduleShortDate(res.atDate)}（未过期）`, 'warning');
+        return;
+    }
+
+    kbState.selectedSong = '';
+    await saveState();
+    renderKanbanPool();
+    renderKanbanTarget();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    updateDrawMetrics();
+    showToast(res.moved ? `《${song}》已从过期日期挪至 ${scheduleShortDate(dateStr)}` : `《${song}》已排入 ${scheduleShortDate(dateStr)}`, 'success');
+}
+
+// =====================================================================
+// 全屏看板排期工作台（双向互拖引擎：零延迟即拖即起 + 拖回左侧歌单池撤销归位）
+// =====================================================================
+let kbDragCtx = null;
+let kbDragPressTimer = null;
+let kbPendingDrag = null;
+let kbDragBound = false;
+let kbSuppressClickUntil = 0;
+let kbTouchBlocker = null;
+
+function bindKanbanDragEvents() {
+    if (kbDragBound) return;
+    kbDragBound = true;
+    const modal = document.getElementById('kanban-board-modal');
+    if (!modal) return;
+
+    modal.addEventListener('click', e => {
+        if (Date.now() < kbSuppressClickUntil) { e.stopPropagation(); e.preventDefault(); }
+    }, true);
+
+    modal.addEventListener('pointerdown', e => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const poolPill = e.target.closest ? e.target.closest('[data-kb-song]') : null;
+        const schedChip = !poolPill && e.target.closest ? e.target.closest('[data-kb-sched-task]') : null;
+        if (!poolPill && !schedChip) return;
+
+        if (e.pointerType === 'mouse') e.preventDefault();
+        e.stopPropagation();
+        cleanupKanbanDrag(false);
+
+        const mode = poolPill ? 'assign' : 'revoke';
+        const el = poolPill || schedChip;
+        kbPendingDrag = { mode, el, x: e.clientX, y: e.clientY, pointerType: e.pointerType };
+
+        if (e.pointerType !== 'mouse') {
+            kbDragPressTimer = setTimeout(() => {
+                kbDragPressTimer = null;
+                if (kbPendingDrag) {
+                    const p = kbPendingDrag;
+                    kbPendingDrag = null;
+                    startKanbanDrag(p.mode, p.el, p.x, p.y);
+                }
+            }, 110);
+        }
+    });
+
+    document.addEventListener('pointermove', e => {
+        if (kbPendingDrag && !kbDragCtx) {
+            const dx = e.clientX - kbPendingDrag.x;
+            const dy = e.clientY - kbPendingDrag.y;
+            if (kbPendingDrag.pointerType === 'mouse') {
+                if (Math.hypot(dx, dy) > 4) {
+                    const p = kbPendingDrag;
+                    kbPendingDrag = null;
+                    startKanbanDrag(p.mode, p.el, e.clientX, e.clientY);
+                }
+            } else {
+                if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+                    if (kbDragPressTimer) { clearTimeout(kbDragPressTimer); kbDragPressTimer = null; }
+                    kbPendingDrag = null;
+                    return;
+                }
+                if (Math.abs(dx) > 7 && Math.abs(dx) >= Math.abs(dy)) {
+                    if (kbDragPressTimer) { clearTimeout(kbDragPressTimer); kbDragPressTimer = null; }
+                    const p = kbPendingDrag;
+                    kbPendingDrag = null;
+                    startKanbanDrag(p.mode, p.el, e.clientX, e.clientY);
+                }
+            }
+        }
+        if (!kbDragCtx) return;
+        e.preventDefault();
+        moveKanbanDragGhost(e.clientX, e.clientY);
+    }, { passive: false });
+
+    document.addEventListener('pointerup', async () => {
+        if (kbDragPressTimer) { clearTimeout(kbDragPressTimer); kbDragPressTimer = null; }
+        kbPendingDrag = null;
+        if (!kbDragCtx) return;
+
+        const ctx = kbDragCtx;
+        cleanupKanbanDrag(true);
+
+        if (ctx.mode === 'assign' && ctx.song && ctx.targetDate) {
+            kbState.selectedSong = ctx.song;
+            await handleKanbanDateTap(ctx.targetDate);
+        } else if (ctx.mode === 'revoke' && ctx.taskId && ctx.fromDate) {
+            if (ctx.overPool) {
+                await revokeKanbanScheduledTask(ctx.fromDate, ctx.taskId);
+            } else if (ctx.targetDate && ctx.targetDate !== ctx.fromDate) {
+                const ok = await moveScheduleTaskToDate(ctx.fromDate, ctx.taskId, ctx.targetDate);
+                if (ok) { renderKanbanPool(); renderKanbanTarget(); }
+            }
+        }
+    });
+
+    document.addEventListener('pointercancel', () => cleanupKanbanDrag(false));
+    modal.addEventListener('contextmenu', e => {
+        if (e.target.closest && (e.target.closest('[data-kb-song]') || e.target.closest('[data-kb-sched-task]'))) e.preventDefault();
+    });
+}
+
+function startKanbanDrag(mode, el, x, y) {
+    const rect = el.getBoundingClientRect();
+    const ghostEl = el.cloneNode(true);
+    ghostEl.classList.add('kb-drag-ghost');
+    ghostEl.removeAttribute('data-kb-song');
+    ghostEl.removeAttribute('data-kb-sched-task');
+    ghostEl.style.width = `${Math.min(rect.width, 220)}px`;
+    ghostEl.style.left = `${rect.left}px`;
+    ghostEl.style.top = `${rect.top}px`;
+    document.body.appendChild(ghostEl);
+
+    el.classList.add('is-dragging');
+    try { if (navigator.vibrate) navigator.vibrate(10); } catch (err) {}
+
+    kbTouchBlocker = ev => { if (kbDragCtx) ev.preventDefault(); };
+    document.addEventListener('touchmove', kbTouchBlocker, { passive: false });
+
+    kbDragCtx = {
+        mode,
+        song: mode === 'assign' ? (el.dataset.kbSong || '') : '',
+        taskId: mode === 'revoke' ? (el.dataset.kbSchedTask || '') : '',
+        fromDate: mode === 'revoke' ? (el.dataset.kbSchedDate || '') : '',
+        pillEl: el,
+        ghostEl,
+        targetDate: '',
+        overPool: false,
+        offsetX: Math.min(x - rect.left, 110),
+        offsetY: y - rect.top
+    };
+}
+
+function moveKanbanDragGhost(x, y) {
+    if (!kbDragCtx) return;
+    kbDragCtx.ghostEl.style.left = `${x - kbDragCtx.offsetX}px`;
+    kbDragCtx.ghostEl.style.top = `${y - kbDragCtx.offsetY}px`;
+
+    const hitEl = document.elementFromPoint(x, y);
+    const poolZone = hitEl && hitEl.closest ? hitEl.closest('[data-kb-pool-zone]') : null;
+    const dropCell = hitEl && hitEl.closest ? hitEl.closest('[data-kb-date]') : null;
+    const nextDate = dropCell ? (dropCell.dataset.kbDate || '') : '';
+    const nextOverPool = kbDragCtx.mode === 'revoke' && Boolean(poolZone);
+
+    if (nextOverPool !== kbDragCtx.overPool) {
+        kbDragCtx.overPool = nextOverPool;
+        document.querySelectorAll('.kb-pool-revoke-hover').forEach(el => el.classList.remove('kb-pool-revoke-hover'));
+        if (nextOverPool && poolZone) poolZone.classList.add('kb-pool-revoke-hover');
+    }
+
+    const effectiveDate = nextOverPool ? '' : nextDate;
+    if (effectiveDate !== kbDragCtx.targetDate) {
+        kbDragCtx.targetDate = effectiveDate;
+        document.querySelectorAll('.kb-drop-hover').forEach(el => el.classList.remove('kb-drop-hover'));
+        if (effectiveDate && dropCell) dropCell.classList.add('kb-drop-hover');
+    }
+}
+
+async function revokeKanbanScheduledTask(fromDate, taskId) {
+    const arr = state.schedules[fromDate];
+    if (!Array.isArray(arr)) return;
+    const task = arr.find(t => t.id === taskId);
+    if (!task) return;
+
+    removeScheduleTaskFromDate(fromDate, taskId);
+    setSongScheduledDate(task.showId, task.song, '');
+
+    await saveState();
+    renderKanbanPool();
+    renderKanbanTarget();
+    renderScheduleWorkspaceBoard();
+    renderCalendarView();
+    renderSetlistView();
+    updateDrawMetrics();
+    showToast(`已撤销《${task.song}》${scheduleShortDate(fromDate)} 排期，已归位`, 'info');
+}
+
+function cleanupKanbanDrag(wasDragged) {
+    if (kbDragPressTimer) { clearTimeout(kbDragPressTimer); kbDragPressTimer = null; }
+    kbPendingDrag = null;
+    if (kbTouchBlocker) { document.removeEventListener('touchmove', kbTouchBlocker); kbTouchBlocker = null; }
+    if (kbDragCtx) {
+        if (kbDragCtx.ghostEl && kbDragCtx.ghostEl.parentNode) kbDragCtx.ghostEl.remove();
+        if (kbDragCtx.pillEl) kbDragCtx.pillEl.classList.remove('is-dragging');
+        kbDragCtx = null;
+    }
+    document.querySelectorAll('.kb-drop-hover').forEach(el => el.classList.remove('kb-drop-hover'));
+    document.querySelectorAll('.kb-pool-revoke-hover').forEach(el => el.classList.remove('kb-pool-revoke-hover'));
+    if (wasDragged) kbSuppressClickUntil = Date.now() + 450;
 }

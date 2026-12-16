@@ -46,6 +46,63 @@ function isShowSpecialSong(showId, songName) {
     return getShowSpecialSongs(showId).includes(songName);
 }
 
+// 小卡片分类徽标口径：限定 > 点歌 > 常规（与 getGroupedSetlistForShow 分组完全一致，
+// 保证一首歌只会亮一个分类标；手工搜进来、不在本场歌单里的歌返回空）
+function getSongSetlistCategory(showId, songName) {
+    if (!showId || !songName) return { type: '', reqInfo: null };
+    if (isShowSpecialSong(showId, songName)) return { type: 'special', reqInfo: null };
+    const reqInfo = getShowRequestInfo(showId, songName);
+    if (reqInfo) return { type: 'request', reqInfo };
+    const { regular } = getGroupedSetlistForShow(showId);
+    if (regular.includes(songName)) return { type: 'regular', reqInfo: null };
+    return { type: '', reqInfo: null };
+}
+
+// =====================================================================
+// 场次编号：整场依次占整数（从基数起），特殊场（weight 0<w<1）显示
+// 「上一整场 + 自上一整场以来的权重累计」但不推整数；weight 0 = 未演，
+// 不占号。基数 = 列表第 1 场的实际编号（state.showNumberBase，默认 1）。
+// 例：基数 99 + 前 9 场整场 + 0.33 场 → 108.33，下一场整场 = 109。
+// 规则区间 startShowIndex/endShowIndex 按这个精确编号比较。
+// =====================================================================
+function getShowWeight(sh) {
+    const w = Number(sh && sh.weight);
+    return Number.isFinite(w) ? w : 1;
+}
+
+function formatShowNo(no) {
+    const r = Math.round(Number(no) * 100) / 100;
+    if (!Number.isFinite(r) || r <= 0) return '';
+    return String(r);
+}
+
+function getShowDisplayNo(idx) {
+    const shows = state.shows || [];
+    if (idx < 0 || idx >= shows.length) return 0;
+    const base = Number(state.showNumberBase);
+    let counter = Number.isFinite(base) && base >= 1 ? Math.floor(base) : 1;
+    let frac = 0;
+    let no = 0;
+    for (let i = 0; i <= idx; i++) {
+        const w = getShowWeight(shows[i]);
+        if (w >= 1) { no = counter; counter += 1; frac = 0; }
+        else if (w <= 0) { no = 0; }
+        else { frac += w; no = (counter - 1) + frac; }
+    }
+    return no;
+}
+
+// 展示位统一走这里：整场「第 99 场」、小数「第 108.33 场」、未演「未演」
+function showNoText(idx) {
+    const no = getShowDisplayNo(idx);
+    return no > 0 ? `第 ${formatShowNo(no)} 场` : '未演';
+}
+
+// 生成对象里带编号（showIndex）的展示位用：0 = 未演
+function showIndexText(no) {
+    return Number(no) > 0 ? `第 ${formatShowNo(no)} 场` : '未演';
+}
+
 function formatSongWithRequestTag(showId, songName) {
     if (isShowSpecialSong(showId, songName)) {
         return `[单场限定] 《${songName}》`;
@@ -65,11 +122,11 @@ function getBaseRegularSetlistForShow(showId) {
         list = [...state.showOverrides[showId].customList];
     } else {
         const showIdx = state.shows.findIndex(s => s.id === showId);
-        const showNumber = showIdx + 1;
         list = [...state.baseSongs];
 
         state.rules.forEach(rule => {
             if (rule.enabled === false) return;
+            const showNumber = getShowDisplayNo(showIdx);   // 精确编号（含 0.33 这类小数）
             const startOk = showNumber >= (rule.startShowIndex || 1);
             const endOk = !rule.endShowIndex || showNumber <= rule.endShowIndex;
             if (!startOk || !endOk) return;
@@ -112,10 +169,21 @@ function getEffectiveSetlistForShow(showId) {
 // 1. 剥离中英文括号 (...) / （...） 提取纯文本作为亮点/连点加唱备注（不含括号）
 // 2. 识别 A/B/C/D 方位（未知留空）
 // 3. 第 3 首起默认网选
+// 分首规则：空格 / 逗号（,，）/ 顿号（、）/ 分号 / 换行 / 书名号《》 都是分首；
+// 圆括号是附加项，永远黏在最近一首歌上（含《X》后紧跟的（+演员））；
+// 《》里的空格不切分（保护英文歌名）；漏写半个《》时结尾照常冲刷、由清理剥括号兜底
 function parseSmartRequestInput(rawText, existingCount = 0) {
     const tokens = [];
     let buf = '';
-    let depth = 0;
+    let depth = 0;        // 圆括号深度
+    let inBook = false;   // 正在收《》歌名
+    let bookDone = false; // 刚收完一个完整《X》，等下一个边界再冲（让附加项黏上来）
+
+    const flush = () => {
+        if (buf.trim()) tokens.push(buf.trim());
+        buf = '';
+        bookDone = false;
+    };
 
     for (let i = 0; i < rawText.length; i++) {
         const ch = rawText[i];
@@ -125,14 +193,23 @@ function parseSmartRequestInput(rawText, existingCount = 0) {
         } else if (ch === ')' || ch === '）') {
             depth = Math.max(0, depth - 1);
             buf += ch;
-        } else if (depth === 0 && /[\s,，、;；\n\r]/.test(ch)) {
-            if (buf.trim()) tokens.push(buf.trim());
-            buf = '';
+        } else if (ch === '《' && depth === 0) {
+            flush();            // 《 前面的散字自成一首
+            inBook = true;
+            buf = '《';
+        } else if (ch === '》' && inBook) {
+            buf += '》';
+            inBook = false;
+            bookDone = true;    // 歌已完整，但不立刻冲刷——（+演员）还要黏上来
+        } else if (depth === 0 && !inBook && /[\s,，、;；\n\r]/.test(ch)) {
+            flush();
         } else {
+            // 《A》后面直接跟裸文本（如《我害怕》顽疾）：散字另起一首
+            if (bookDone && depth === 0 && ch !== '(' && ch !== '（') flush();
             buf += ch;
         }
     }
-    if (buf.trim()) tokens.push(buf.trim());
+    flush();
 
     const parsed = [];
     tokens.forEach(tok => {
@@ -207,7 +284,7 @@ function getAllDrawableCombos(scopeShows = null) {
             if (isEligibleStatus && !meta.isSnoozed) {
                 combos.push({
                     showId: show.id,
-                    showIndex: idx + 1,
+                    showIndex: getShowDisplayNo(idx),
                     showTitle: show.title,
                     song,
                     comboKey: makeComboKey(show.id, song),
@@ -279,7 +356,7 @@ function getActiveSnoozedCombos() {
             if (meta.isSnoozed && (meta.status === 'pending' || meta.status === 'clip')) {
                 list.push({
                     showId: show.id,
-                    showIndex: idx + 1,
+                    showIndex: getShowDisplayNo(idx),
                     showTitle: show.title,
                     song,
                     meta
@@ -320,6 +397,7 @@ const SONG_ALIAS_DICTIONARY = {
 };
 
 function getMergedSongAliases() {
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const disabled = (typeof state !== 'undefined' && Array.isArray(state.disabledBuiltinAliases))
         ? new Set(state.disabledBuiltinAliases)
         : new Set();
@@ -327,6 +405,7 @@ function getMergedSongAliases() {
     Object.entries(SONG_ALIAS_DICTIONARY).forEach(([k, v]) => {
         if (!disabled.has(k)) baseFiltered[k] = v;
     });
+    // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
     const custom = (typeof state !== 'undefined' && state.customSongAliases && typeof state.customSongAliases === 'object')
         ? state.customSongAliases
         : {};
@@ -421,6 +500,7 @@ function findSongHitAtPos(text, startIdx, showSongs) {
         if (alias.length === 1) {
             const re = new RegExp(`(?:^|[\\s，,。.！!？?：:；;、《<【「])(${escapeRegExpForMatch(alias)})(?:$|[\\s，,。.！!？?：:；;、》>】」])`);
             const m = sub.match(re);
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             if (m && typeof m.index === 'number') {
                 const off = m[0].indexOf(m[1]);
                 const pos = startIdx + m.index + (off >= 0 ? off : 0);
@@ -474,6 +554,7 @@ function findSongHitAtPos(text, startIdx, showSongs) {
         if (core.length === 1) {
             const re = new RegExp(`(?:^|[\\s，,。.！!？?：:；;、《<【「])(${escapeRegExpForMatch(core)})(?:$|[\\s，,。.！!？?：:；;、》>】」])`);
             const m = sub.match(re);
+            // [FIX-KEEP] 历史边界/兼容修复逻辑，严禁删除
             if (m && typeof m.index === 'number') {
                 const off = m[0].indexOf(m[1]);
                 const pos = startIdx + m.index + (off >= 0 ? off : 0);

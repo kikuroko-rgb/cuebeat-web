@@ -45,7 +45,7 @@ html, body {
 }
 @media (min-width: 768px) {
     .workspace-aligned-drawer {
-        left: max(0px, calc(50vw - 24rem));
+        left: max(0px, calc(50vw - 36rem));
     }
 }
 /* 双竖列双栏独立流式布局：左右两列各自按内容高度排布，互不影响隔壁 */
@@ -67,6 +67,20 @@ html, body {
     display: flex;
     flex-direction: column;
     gap: 7px;
+}
+/* 双列之间的浅色竖向分隔列（窄屏单列堆叠时隐藏） */
+.setlist-col-divider {
+    display: none;
+}
+@media (min-width: 640px) {
+    .setlist-col-divider {
+        display: block;
+        align-self: stretch;
+        flex: 0 0 1px;
+        width: 1px;
+        background-color: #E3EAE5;
+        border-radius: 999px;
+    }
 }
 
 /* 方案 B：28px 加大圆角方钮（4 个并排） */
@@ -1095,10 +1109,19 @@ nav .bg-forest {
     border-color: #EED8BE !important;
 }
 .sched-hl-line {
-    background-color: #FFFFFF !important;
-    border-color: #E8E2D5 !important;
+    align-items: flex-start !important;
+    padding: 4px 8px !important;
+    background-color: #FBF8EE !important;
+    border-color: #EDE6D6 !important;
     color: #5C554B !important;
     font-size: 12px !important;
+}
+.sched-hl-line svg {
+    margin-top: 2px;
+}
+.sched-task-row-priority .sched-hl-line {
+    background-color: #FFFCF4 !important;
+    border-color: #F2E4CE !important;
 }
 /* =====================================================================
    v19 备注与任务清单平行排布：不再塞进单条任务卡内部，单独成平行备注区
@@ -1331,6 +1354,93 @@ nav .bg-forest {
 }
 
 /* =====================================================================
+   小卡片标题行分类徽标：限定 / 点歌N / 网选·现场（可点切）/ 常规
+   与排期板 .sched-badge-* 同色系，尺寸小一号（卡片里贴标题不抢戏）
+   ===================================================================== */
+.sqc-title-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+.sqc-song-tags {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+}
+.sqc-song-tags:empty {
+    display: none;
+}
+.sqc-tag {
+    flex: none;
+    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.35;
+    white-space: nowrap;
+}
+/* 限定：琥珀实底，和排期板「限定」同色 */
+.sqc-tag-special {
+    background-color: #A87C2A;
+    border-color: #8C6516;
+    color: #FFFFFF;
+}
+/* 点歌：深蓝实底，和排期板「点歌N」同色 */
+.sqc-tag-req {
+    background-color: #2F5273;
+    border-color: #23405C;
+    color: #FFFFFF;
+}
+/* 网选 / 现场：描边键，点一下就地互换（第 3 首起默认网选，例外要能改）
+   它是可点控件，所以比两侧徽标高一点、横留白多一点，方便手指 */
+.sqc-tag-mode {
+    display: inline-flex;
+    align-items: center;
+    min-height: 25px;
+    padding: 0 8px;
+    background-color: #FFFFFF;
+    border-color: #C9D6CD;
+    color: #5C7066;
+    cursor: pointer;
+    transition: background-color 0.12s, color 0.12s, border-color 0.12s, transform 0.12s;
+}
+.sqc-tag-mode.is-online {
+    background-color: #EDF5F2;
+    border-color: #1A6B62;
+    color: #1A6B62;
+}
+.sqc-tag-mode:active {
+    transform: scale(0.94);
+}
+/* 常规：灰绿描边，只在确实属于本场常规歌单时出现 */
+.sqc-tag-regular {
+    background-color: #F1F5F1;
+    border-color: #C9D6CD;
+    color: #5C7066;
+}
+
+/* =====================================================================
+   场次小卡片（show-quick-card-modal）：进度条与统计行
+   骨架复用歌卡的 rounded-xl/sage-tint 块，这里只补进度条
+   ===================================================================== */
+.shc-progress-track {
+    height: 6px;
+    border-radius: 999px;
+    background-color: #FFFFFF;
+    border: 1px solid rgba(45, 106, 79, 0.18);
+    overflow: hidden;
+}
+.shc-progress-bar {
+    height: 100%;
+    border-radius: 999px;
+    background-color: #2D6A4F;
+    transition: width 0.25s ease;
+}
+
+/* =====================================================================
    优先级 1-5（小卡片）与排期板行首徽标
    数字越小越靠前：排序只认这个数字，星标仍只是配色/复制前缀
    ===================================================================== */
@@ -1433,4 +1543,740 @@ nav .bg-forest {
 }
 .sched-sort-after {
     box-shadow: inset 0 -2px 0 0 #1D4735 !important;
+}
+
+/* =====================================================================
+   状态键选中态配色（覆盖段，追加于文件末尾）
+   降低「未/缺」存在感、「片段」柔和雾蓝、「整曲已发」稳重深绿
+   仅覆盖颜色四属性，不碰尺寸/间距/布局
+   ===================================================================== */
+.sched-status-key.is-on.is-pending, .sqc-status-key.is-on-pending {
+    background-color: #DCE5DF !important;
+    border-color: #C3D0C8 !important;
+    color: #3A4D43 !important;
+}
+.sched-status-key.is-on.is-insufficient, .sqc-status-key.is-on-insufficient {
+    background-color: #EEDADB !important;
+    border-color: #D8B4B8 !important;
+    color: #8C3B42 !important;
+}
+.sched-status-key.is-on.is-clip, .sqc-status-key.is-on-clip {
+    background-color: #DCEAF2 !important;
+    border-color: #B3CEDE !important;
+    color: #2B5B75 !important;
+}
+.sched-status-key.is-on.is-full, .sqc-status-key.is-on-full {
+    background-color: #1D4735 !important;
+    border-color: #1D4735 !important;
+    color: #FFFFFF !important;
+}
+
+/* =====================================================================
+   状态键选中态配色（覆盖段 2：歌单页三组共用键，与排期板/小卡片同套色）
+   行内单按钮 setlist-status-current / 浮层选项 menu-item / 旧版四按钮 btn-b
+   仅覆盖颜色三属性，不碰尺寸/间距/布局
+   ===================================================================== */
+.setlist-status-btn-b.active-pending,
+.setlist-status-current.active-pending,
+.setlist-status-menu-item.active-pending {
+    background-color: #DCE5DF !important;
+    border-color: #C3D0C8 !important;
+    color: #3A4D43 !important;
+}
+.setlist-status-btn-b.active-insufficient,
+.setlist-status-current.active-insufficient,
+.setlist-status-menu-item.active-insufficient {
+    background-color: #EEDADB !important;
+    border-color: #D8B4B8 !important;
+    color: #8C3B42 !important;
+}
+.setlist-status-btn-b.active-clip,
+.setlist-status-current.active-clip,
+.setlist-status-menu-item.active-clip {
+    background-color: #DCEAF2 !important;
+    border-color: #B3CEDE !important;
+    color: #2B5B75 !important;
+}
+.setlist-status-btn-b.active-full,
+.setlist-status-current.active-full,
+.setlist-status-menu-item.active-full {
+    background-color: #1D4735 !important;
+    border-color: #1D4735 !important;
+    color: #FFFFFF !important;
+}
+
+/* =====================================================================
+   百场混剪导演分镜墙（B1 分列轨道版：左场次 · 中特殊点/亮点+右靠P1~P5 · 右0717/造型师）
+   ===================================================================== */
+.ruler-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    border: 1px solid #DCE5DF;
+    background-color: #F6F8F7;
+    color: #5A6B62;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+.ruler-pill:hover {
+    border-color: #2D6A4F;
+    color: #1D4735;
+    background-color: #FFFFFF;
+}
+.ruler-pill.has-highlight {
+    background-color: #EDF6F0;
+    border-color: #93B79F;
+    color: #143628;
+    font-weight: 800;
+}
+.leg-chapter-box {
+    background-color: #FFFFFF;
+    border: 1px solid #DCE5DF;
+    border-radius: 18px;
+    padding: 12px 14px;
+    box-shadow: 0 2px 8px rgba(20, 46, 34, 0.03);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+/* B1 三列轨道：左场次固定宽 · 中特殊点/亮点占最大宽度 · 右0717/造型师独立对齐 */
+.b1-show-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1px solid #E4EBE7;
+    background-color: #FAFBF9;
+    cursor: pointer;
+    transition: border-color 0.14s, background-color 0.14s;
+}
+@media (min-width: 720px) {
+    .b1-show-row {
+        display: grid;
+        grid-template-columns: 184px minmax(0, 1fr) 176px;
+        align-items: center;
+        gap: 10px;
+    }
+}
+.b1-show-row:hover {
+    border-color: #93B79F;
+    background-color: #FFFFFF;
+}
+.b1-show-row.sheet-cancelled {
+    background-color: #F4F5F4;
+    border-color: #E2E5E3;
+    opacity: 0.85;
+}
+.b1-show-row.sheet-milestone {
+    background-color: #F7F2FB;
+    border-color: #C9A9E0;
+    box-shadow: inset 3px 0 0 #7E4BB8;
+}
+/* 中间特殊点与亮点区（占比较长，P1~P5 换装靠最右边，无换装不占位） */
+.b1-mid-zone {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+@media (min-width: 720px) {
+    .b1-mid-zone {
+        padding-left: 10px;
+        border-left: 1px solid #E5ECE8;
+    }
+}
+/* 右侧返场服装框 + 造型师 独立列 */
+.b1-right-zone {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+@media (min-width: 720px) {
+    .b1-right-zone {
+        padding-left: 10px;
+        border-left: 1px solid #E5ECE8;
+    }
+}
+/* P1~P5 换装胶囊（小号男装图标 + 实心暖金底，靠中间区最右侧） */
+.outfit-part-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1.5px 7px;
+    border-radius: 6px;
+    background-color: #F6E7B6;
+    border: 1px solid #C89B3C;
+    color: #6E4B0E;
+    font-size: 11px;
+    font-weight: 800;
+    white-space: nowrap;
+    margin-left: auto;
+    flex: none;
+}
+/* 返场服装框（配色 2：新款青碧松石绿框，与正片暖金拉开冷暖区分；延续款保持素白描边框） */
+.encore-new-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 8px;
+    border-radius: 7px;
+    background-color: #E0F2F1;
+    border: 1.5px solid #35978F;
+    color: #114B47;
+    font-size: 11.5px;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.encore-same-box {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 7px;
+    background-color: #FFFFFF;
+    border: 1px solid #D5DFD9;
+    color: #4A5B52;
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+.stylist-plain-tag {
+    font-size: 11px;
+    font-weight: 700;
+    color: #5A6B62;
+    background-color: #EEF2EF;
+    border-radius: 5px;
+    padding: 2px 6px;
+    white-space: nowrap;
+}
+/* 特殊点胶囊（珊瑚红，与外观区彻底分离） */
+.special-point-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background-color: #FDF0EC;
+    border: 1px solid #F2B8A8;
+    color: #C84B2F;
+    font-size: 11.5px;
+    font-weight: 800;
+    white-space: nowrap;
+}
+.cut-arc-tag {
+    padding: 1px 6px;
+    border-radius: 5px;
+    background-color: #F3F6F4;
+    border: 1px solid #D5DFD9;
+    color: #2D6A4F;
+    font-size: 10.5px;
+    font-weight: 800;
+}
+.sheet-milestone-tag {
+    font-size: 10.5px;
+    font-weight: 800;
+    color: #6B3FA0;
+    background-color: #EFE3F8;
+    border: 1px solid #D3B6EA;
+    border-radius: 5px;
+    padding: 0 5px;
+    white-space: nowrap;
+}
+.sheet-chip {
+    font-size: 10px;
+    font-weight: 800;
+    line-height: 1.4;
+    border-radius: 5px;
+    padding: 0 4px;
+    white-space: nowrap;
+}
+.sheet-chip-full     { background-color: #1D4735; color: #FFFFFF; }
+.sheet-chip-clip     { background-color: #DCEAF2; color: #2B5B75; border: 1px solid #B3CEDE; }
+.sheet-chip-insufficient { background-color: #EEDADB; color: #8C3B42; border: 1px solid #D8B4B8; }
+.sheet-chip-pending  { background-color: #DCE5DF; color: #3A4D43; border: 1px solid #C3D0C8; }
+
+/* ===== DY. 场次工作页：亮点面板 + 单行曲目清单 + 排期流水限高 ===== */
+.sw-sched-scroll {
+    max-height: 260px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
+.sw-sched-scroll::-webkit-scrollbar { width: 4px; }
+.sw-sched-scroll::-webkit-scrollbar-thumb { background: #C3D0C8; border-radius: 999px; }
+.sw-songs-scroll {
+    height: calc(100dvh - 190px);
+    min-height: 280px;
+    max-height: 680px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+    scrollbar-width: thin;
+}
+.sw-songs-scroll::-webkit-scrollbar { width: 4px; }
+.sw-songs-scroll::-webkit-scrollbar-thumb { background: #C3D0C8; border-radius: 999px; }
+/* 单行曲目行 */
+.sw-song-row {
+    background-clip: padding-box;
+}
+/* 单行状态键：紧凑版（不污染歌单小卡片的 sqc-status-grid） */
+.sw-song-keys {
+    display: grid;
+    gap: 3px;
+    grid-template-columns: 1fr 1fr 1.15fr 1.45fr;
+    margin-left: auto;
+    flex: 0 1 auto;
+    width: min(232px, 52%);
+}
+.sw-song-keys .sqc-status-key {
+    height: 26px;
+    font-size: 10.5px;
+    border-radius: 8px;
+    padding: 0 2px;
+}
+/* 有亮点备注的红点 */
+.sw-note-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background-color: #C0392B;
+    flex: none;
+    box-shadow: 0 0 0 2px rgba(192, 57, 43, 0.15);
+}
+
+/* =====================================================================
+   全站宽屏双栏自适应 + 全屏看板双端布局（手机竖版自适应 / 电脑横版左右双栏）
+   ===================================================================== */
+@media (min-width: 900px) {
+    #schedule-board-list {
+        display: block !important;
+        column-count: 2;
+        column-gap: 10px;
+    }
+    #schedule-board-list > div {
+        break-inside: avoid;
+        margin-bottom: 10px;
+    }
+}
+
+/* 极简左右双栏时间线（左素雅胶囊竖轴 + 右侧固定履历详情栏） */
+.tl-split-layout {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 100%;
+}
+@media (min-width: 900px) {
+    .tl-split-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr);
+        gap: 14px;
+        align-items: start;
+    }
+}
+.tl-linear-board {
+    width: 100%;
+    background-color: #FFFFFF;
+    border: 1px solid #E2E9E5;
+    border-radius: 18px;
+    padding: 16px 18px;
+    box-shadow: 0 1px 6px rgba(20, 46, 34, 0.03);
+}
+.tl-node-row {
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+}
+.tl-date-col {
+    width: 72px;
+    flex-shrink: 0;
+    text-align: right;
+    padding-top: 1px;
+}
+@media (min-width: 640px) {
+    .tl-date-col {
+        width: 84px;
+    }
+}
+.tl-axis-col {
+    width: 14px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+}
+.tl-axis-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 9999px;
+    margin-top: 6px;
+    flex-shrink: 0;
+    background-color: #CBD5CF;
+    border: 2px solid #FFFFFF;
+    box-shadow: 0 0 0 1.5px #DCE5DF;
+}
+.tl-axis-dot.is-today {
+    background-color: #DF6B4E;
+    box-shadow: 0 0 0 3px rgba(223, 107, 78, 0.2);
+}
+.tl-axis-dot.is-done {
+    background-color: #16A34A;
+    box-shadow: 0 0 0 2px #DCFCE7;
+}
+.tl-axis-line {
+    width: 1.5px;
+    flex: 1;
+    min-height: 16px;
+    background-color: #E8EFEA;
+    margin: 3px 0;
+}
+.tl-node-row:last-child .tl-axis-line {
+    display: none;
+}
+.tl-body-col {
+    flex: 1;
+    min-width: 0;
+    padding-bottom: 16px;
+}
+.tl-node-row:last-child .tl-body-col {
+    padding-bottom: 2px;
+}
+/* 素雅白胶囊：去渐变色块、去冗余按钮，仅留状态圆点 + 场次 + 歌名 */
+.tl-capsule {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    padding: 5px 12px 5px 8px;
+    border-radius: 9999px;
+    border: 1px solid #E2E9E5;
+    background-color: #FAFBF9;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+}
+.tl-capsule:hover {
+    border-color: #93B79F;
+    background-color: #FFFFFF;
+}
+.tl-capsule.is-active {
+    background-color: #FFFFFF;
+    border-color: #1B4332;
+    box-shadow: 0 2px 8px rgba(27, 67, 50, 0.1);
+}
+.tl-status-dot-btn {
+    width: 16px;
+    height: 16px;
+    border-radius: 9999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border: 1.5px solid #DF6B4E;
+    background-color: #FFF5F2;
+    color: #DF6B4E;
+    font-size: 9.5px;
+    font-weight: 900;
+    cursor: pointer;
+    transition: transform 0.12s;
+}
+.tl-status-dot-btn:hover {
+    transform: scale(1.12);
+}
+.tl-status-dot-btn.is-clip {
+    border-color: #0284C7;
+    background-color: #0284C7;
+    color: #FFFFFF;
+}
+.tl-status-dot-btn.is-full {
+    border-color: #16A34A;
+    background-color: #16A34A;
+    color: #FFFFFF;
+}
+.tl-detail-pane {
+    display: none;
+}
+@media (min-width: 900px) {
+    .tl-detail-pane {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        position: sticky;
+        top: 68px;
+        background-color: #FFFFFF;
+        border: 1px solid #E2E9E5;
+        border-radius: 18px;
+        padding: 16px;
+        box-shadow: 0 1px 6px rgba(20, 46, 34, 0.03);
+    }
+}
+
+.kb-workspace-shell {
+    max-width: 1480px;
+}
+/* 手机端（<768px）：上方高度随内容自适应，最高不超过 44dvh */
+.kb-top-pane {
+    flex: 0 0 auto;
+    max-height: 44dvh;
+}
+.kb-bottom-pane {
+    flex: 1 1 0%;
+    min-height: 0;
+}
+/* 电脑端（≥768px）：横版左右双栏（左 45% 舒展3列大胶囊 + 右 55% 高呼吸感双列轻卡片） */
+@media (min-width: 768px) {
+    .kb-top-pane {
+        flex: 0 0 45%;
+        max-width: 620px;
+        max-height: none;
+        height: 100%;
+    }
+    .kb-bottom-pane {
+        flex: 1 1 55%;
+        height: 100%;
+    }
+}
+
+/* 方案 B：大字号 3 列胖嘟嘟马卡龙胶囊网格（手机 2 列 / 电脑 3 列） */
+.kb-group-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 800;
+    color: #5A6B62;
+    padding: 2px 2px 0;
+}
+.kb-group-label::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background-color: #E2E8E4;
+}
+.kb-song-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+@media (min-width: 768px) {
+    .kb-song-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 9px;
+    }
+}
+
+/* 胖嘟嘟马卡龙糖果气泡：大字号(13.5px) + 立体微高光 + 柔和马卡龙色阶 */
+.kb-song-pill {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    min-height: 39px;
+    padding: 5px 11px;
+    border-radius: 20px;
+    border: 1.5px solid #D6E4DC;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F3F8F5 100%);
+    color: #16221C;
+    font-size: 13.5px;
+    font-weight: 800;
+    cursor: pointer;
+    user-select: none;
+    -webkit-touch-callout: none;
+    box-shadow: 0 2px 5px rgba(24, 52, 38, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    transition: transform 0.14s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+.kb-song-pill:hover {
+    transform: translateY(-1px);
+    border-color: #8FB8A2;
+    box-shadow: 0 4px 10px rgba(24, 52, 38, 0.09), inset 0 1px 0 #FFFFFF;
+}
+.kb-song-pill:active {
+    transform: scale(0.95);
+}
+/* 点歌：马卡龙天空蓝气泡 */
+.kb-song-pill.is-request {
+    background: linear-gradient(180deg, #F4F9FF 0%, #E3F0FC 100%);
+    border-color: #B4D2F0;
+    color: #1E446B;
+}
+/* 已发片段（待发整曲）：马卡龙薄荷苏打气泡 */
+.kb-song-pill.is-clip {
+    background: linear-gradient(180deg, #F2FBF7 0%, #DFF3EA 100%);
+    border-color: #A6D6C0;
+    color: #1B543E;
+}
+/* 单场限定：马卡龙奶油蜜桃气泡 */
+.kb-song-pill.is-special {
+    background: linear-gradient(180deg, #FFFBF0 0%, #FBEBD0 100%);
+    border-color: #E3BE7D;
+    color: #6E4911;
+}
+/* 星标优先且常规：马卡龙樱花奶粉气泡 */
+.kb-song-pill.is-star-regular {
+    background: linear-gradient(180deg, #FFF8F9 0%, #FCE9ED 100%);
+    border-color: #EBB8C3;
+    color: #6E2B39;
+}
+.kb-song-pill.is-selected {
+    background: linear-gradient(180deg, #EA7B5F 0%, #DF6B4E 100%) !important;
+    border-color: #C85337 !important;
+    color: #FFFFFF !important;
+    box-shadow: 0 4px 12px rgba(223, 107, 78, 0.32);
+}
+.kb-song-pill.is-selected span {
+    color: #FFFFFF !important;
+}
+
+/* 右侧高呼吸感双列轻卡片：空档日期收窄成轻量行，有排期自然撑开，消除压抑大方框 */
+.kb-schedule-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 7px;
+    align-content: start;
+}
+@media (min-width: 768px) {
+    .kb-schedule-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        align-content: start;
+    }
+}
+
+.kb-drop-card {
+    border: 1px solid #E2E9E5;
+    border-radius: 14px;
+    padding: 8px 11px;
+    background-color: #FFFFFF;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+}
+.kb-drop-card.is-empty-day {
+    background-color: #F8FAF9;
+    border-color: #E8EEEC;
+    padding: 6px 11px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+}
+.kb-drop-card.is-today-card {
+    background-color: #FFF9F7;
+    border-color: #F2B8A8;
+    box-shadow: 0 2px 8px rgba(223, 107, 78, 0.08);
+}
+.kb-drop-card.is-ready {
+    cursor: pointer;
+    border-style: dashed;
+    border-color: #93B79F;
+}
+.kb-drop-card.is-ready:hover {
+    background-color: #FDF0EC;
+    border-color: #DF6B4E;
+}
+
+.kb-month-wrap {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+}
+.kb-month-days-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    grid-auto-rows: minmax(64px, 1fr);
+    gap: 5px;
+}
+.kb-cal-cell {
+    min-height: 58px;
+    padding: 5px;
+    border-radius: 11px;
+    border: 1px solid #E2E8E4;
+    background-color: #F8FAF9;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2.5px;
+    overflow: hidden;
+    transition: border-color 0.15s, background-color 0.15s;
+}
+.kb-cal-cell.is-ready {
+    cursor: pointer;
+    border-style: dashed;
+    border-color: #93B79F;
+}
+.kb-cal-cell.is-ready:hover {
+    background-color: #FDF0EC;
+    border-color: #DF6B4E;
+}
+
+/* 看板第2阶段：跨区手指拖拽浮起胶囊与目标日期磁吸高亮 */
+.kb-song-pill.is-dragging {
+    opacity: 0.35;
+    transform: scale(0.96);
+}
+.kb-drag-ghost {
+    position: fixed;
+    z-index: 90;
+    margin: 0;
+    pointer-events: none;
+    transform: rotate(2deg) scale(1.04);
+    background-color: #DF6B4E !important;
+    border-color: #C85337 !important;
+    color: #FFFFFF !important;
+    box-shadow: 0 12px 26px rgba(223, 107, 78, 0.35);
+    opacity: 0.96;
+}
+.kb-drag-ghost span {
+    color: #FFFFFF !important;
+}
+.kb-drop-hover {
+    outline: 2px solid #DF6B4E !important;
+    outline-offset: 1px;
+    background-color: #FDF0EC !important;
+    border-color: #DF6B4E !important;
+    transform: scale(1.01);
+}
+.kb-pool-revoke-hover {
+    outline: 2px dashed #1D4735 !important;
+    outline-offset: -2px;
+    background-color: #EFF6F1 !important;
+}
+.kb-sched-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+    background-color: #FFFFFF;
+    border: 1.5px solid #C7D8CE;
+    box-shadow: 0 1px 3px rgba(20, 46, 34, 0.06);
+    transition: transform 0.12s, border-color 0.15s, background-color 0.15s, opacity 0.15s;
+}
+.kb-sched-chip:hover {
+    border-color: #DF6B4E;
+    background-color: #FFF9F7;
+    transform: translateY(-1px);
+}
+.kb-sched-chip:active {
+    cursor: grabbing;
+    transform: scale(0.96);
+}
+.kb-sched-chip.is-dragging {
+    opacity: 0.35;
 }
